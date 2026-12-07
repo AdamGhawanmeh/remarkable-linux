@@ -15,6 +15,7 @@ Only the standard library is used so this module has no runtime dependencies.
 from __future__ import annotations
 
 import base64
+import io
 import json
 import logging
 import platform
@@ -99,9 +100,25 @@ class HttpResponse:
 Transport = Callable[[str, str, Mapping[str, str], bytes | None, float], HttpResponse]
 
 
+# Bodies larger than this are streamed in blocks: http.client writes a bytes body with
+# one sendall(), and the socket timeout bounds that whole call (Python >= 3.5), so a
+# large upload fails on any connection slower than size / timeout ("The write operation
+# timed out"; 30 s at 2 MB/s is 60 MB). A file-like body is sent block by block, each
+# write with the full timeout.
+STREAM_BODY_BYTES = 1 << 20
+# After a large body the server reads and checks all of it before it answers.
+LARGE_BODY_TIMEOUT_S = 120.0
+
+
 def urllib_transport(method: str, url: str, headers: Mapping[str, str],
                      body: bytes | None, timeout: float) -> HttpResponse:
-    req = urllib.request.Request(url, data=body, method=method, headers=dict(headers))
+    headers = dict(headers)
+    data: bytes | io.BytesIO | None = body
+    if body is not None and len(body) > STREAM_BODY_BYTES:
+        data = io.BytesIO(body)                       # shares the bytes' buffer: no copy
+        headers["Content-Length"] = str(len(body))    # else urllib would send it chunked
+        timeout = max(timeout, LARGE_BODY_TIMEOUT_S)
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return HttpResponse(resp.status, dict(resp.headers.items()), resp.read())

@@ -11,6 +11,7 @@ import stat
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -244,6 +245,62 @@ class AuthTests(unittest.TestCase):
                         state = AuthStore(self.dir).load()
                 self.assertFalse(state.is_paired)
                 self.assertTrue(state.device_id)
+
+
+class UrllibTransportTests(unittest.TestCase):
+    """urllib_transport against a local server that reads the body slowly."""
+
+    def serve(self, block: int, pause: float):
+        import http.server
+        import threading
+        import time
+        received: dict = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_PUT(self):
+                received["headers"] = dict(self.headers.items())
+                left, parts = int(self.headers["Content-Length"]), []
+                while left:
+                    part = self.rfile.read(min(block, left))
+                    if not part:                            # the client gave up
+                        return
+                    parts.append(part)
+                    left -= len(part)
+                    time.sleep(pause)
+                received["body"] = b"".join(parts)
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/upload", received
+
+    def test_small_body_unchanged(self):
+        url, received = self.serve(block=1 << 16, pause=0)
+        resp = auth.urllib_transport("PUT", url, {"X-Test": "1"}, b"hello", 5.0)
+        self.assertEqual((resp.status, resp.body), (200, b"ok"))
+        self.assertEqual(received["body"], b"hello")
+        self.assertEqual(received["headers"].get("X-Test"), "1")
+
+    def test_large_body_slower_than_timeout(self):
+        """An upload that takes longer than the timeout as a whole, while each block
+        goes through quickly, still arrives whole, with a Content-Length (not chunked).
+        Sent with one sendall() it failed with "timed out"."""
+        body = bytes(range(256)) * (32 << 12)                  # 32 MiB
+        url, received = self.serve(block=1 << 20, pause=0.05)  # about 1.6 s in all
+        with unittest.mock.patch.object(auth, "LARGE_BODY_TIMEOUT_S", 0.5):
+            resp = auth.urllib_transport("PUT", url, {}, body, 0.5)
+        self.assertEqual((resp.status, resp.body), (200, b"ok"))
+        self.assertEqual(received["headers"].get("Content-Length"), str(len(body)))
+        self.assertNotIn("Transfer-Encoding", received["headers"])
+        self.assertEqual(received["body"], body)
 
 
 if __name__ == "__main__":
