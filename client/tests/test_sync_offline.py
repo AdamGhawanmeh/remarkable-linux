@@ -887,6 +887,21 @@ class WriteTests(unittest.TestCase):
         self.sync.create_folder("Outbox")
         self.assertIn("Outbox", [n.name for n in self.remote().nodes.values()])
 
+    def test_blob_upload_answered_202_accepted_is_success(self):
+        # Issue #6: the cloud can answer a blob PUT with 202 Accepted; 3.29 counts any
+        # status outside 4xx/5xx as success.
+        real = self.cloud._put
+
+        def accepted(path, headers, body):
+            resp = real(path, headers, body)
+            if path.startswith("/sync/v3/files/") and resp.status == 200:
+                from core.auth import HttpResponse
+                return HttpResponse(202, {}, b"")
+            return resp
+        self.cloud._put = accepted
+        doc_id = self.sync.import_file(self.file("Accepted.pdf", pdf_bytes(1)), WORK)
+        self.assertEqual(self.remote().get(doc_id).name, "Accepted")
+
     def test_rejected_upload_is_an_error_and_nothing_is_committed(self):
         real = self.cloud._put
 

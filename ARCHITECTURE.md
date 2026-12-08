@@ -418,6 +418,13 @@ Commit sequence:
 1. `PUT /sync/v3/files/{hash}` for each new blob, with `rm-filename` and
    `x-goog-hash: crc32c=<base64 big-endian>`. The server validates the checksum:
    `"message":"invalid checksum"` sits in `upload-blob-job.cpp`'s strings.
+   [B: Reply status. `calculateReplyStatus` (`qt-transaction.cpp`, 0x140333ca0) treats a
+   reply as failed only when its status is in 400–599 (0x14030aa40), or when Qt reports
+   a network error and there is no status. Any other status, **202 Accepted** included,
+   counts as success. `upload-blob-job`'s `requestFailed` (0x1402e4890) special-cases
+   only 400 + `invalid checksum` and 403 + `SignatureDoesNotMatch` ("Cloud refused our
+   upload"). There is no follow-up check after a 2xx. Our client accepts any 2xx
+   (issue #6, where the live cloud answered 202).]
 2. Upload each changed `<id>.docSchema`.
 3. Upload `root.docSchema`.
 4. `PUT /sync/v3/root` with `{"generation": <base>, "hash": <new>}`. The reply carries

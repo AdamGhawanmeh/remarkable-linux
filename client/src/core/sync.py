@@ -80,6 +80,7 @@ FILES_PATH = "/sync/v3/files/"
 FILENAME_HEADER = "rm-filename"
 ROOT_INDEX_NAME = "root.docSchema"
 MISSING_PATH = "/sync/v3/missing"
+SUCCESS_STATUSES = tuple(range(200, 300))      # blob PUT replies that count as stored
 CHECK_FILES_PATH = "/sync/v3/check-files"
 # 3.29's DeletedImmutableAction enum (table 0x141011bc0), index = its value; and the
 # ReasonForRequest enum (table 0x141018b88) of the check-files request.
@@ -1312,10 +1313,14 @@ class SyncClient:
     # -- writing ----------------------------------------------------------------
 
     def upload_blob(self, blob_hash: str, filename: str, data: bytes) -> None:
-        """PUT a blob (idempotent: blobs are named by their hash) and cache it."""
+        """PUT a blob (idempotent: blobs are named by their hash) and cache it.
+
+        Any 2xx is success, 202 Accepted included: 3.29 fails a reply only on a 4xx/5xx
+        status or a network error (qt-transaction.cpp calculateReplyStatus), and its
+        upload-blob-job does no follow-up check after a 2xx (ARCHITECTURE.md 3.3)."""
         headers = {FILENAME_HEADER: filename, "x-goog-hash": goog_hash(data),
                    "Content-Type": "application/octet-stream"}
-        self._request("PUT", FILES_PATH + blob_hash, headers=headers, body=data, accept=(200, 201, 204))
+        self._request("PUT", FILES_PATH + blob_hash, headers=headers, body=data, accept=SUCCESS_STATUSES)
         self.blobs.put(blob_hash, data)
 
     def _put_root(self, generation: int, root_hash: str) -> RootInfo | None:
