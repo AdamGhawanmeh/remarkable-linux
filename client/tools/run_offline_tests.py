@@ -25,6 +25,13 @@ Isolation:
     in the parent, so the workers never rebuild it (and never race on it);
   - nothing is written outside the temporary directory but the timings file.
 
+Hang diagnostics: a worker enables faulthandler (all threads) and arms
+faulthandler.dump_traceback_later(max(30, timeout - 30), exit=False), the timeout being
+passed in the RM_WORKER_TIMEOUT environment variable. A module that hangs therefore writes
+every thread's Python stack to its stderr half a minute before the parent kills it, and for
+a timed-out module the parent's report shows the last 150 lines of its output, which
+include that dump.
+
 test_auth.py and test_sync.py are manual live-cloud tools and are never run, whatever the
 pattern.
 
@@ -53,6 +60,7 @@ SRC = REPO / "client" / "src"
 TESTS = REPO / "client" / "tests"
 NEVER = {"test_auth", "test_sync"}
 RESULT_TAG = "@@RESULT@@"
+TIMEOUT_ENV = "RM_WORKER_TIMEOUT"
 
 # Run in the parent (python -I -c) before any worker: make remarkable.rcc fresh the way
 # ui.quick.assets.register_resources does, without registering it. No Qt resource call
@@ -82,6 +90,13 @@ del app
 def worker(module: str, verbose: bool) -> int:
     sys.path.insert(0, str(TESTS))
     sys.path.insert(0, str(SRC))
+    import faulthandler
+    faulthandler.enable(all_threads=True)
+    try:
+        timeout = float(os.environ.get(TIMEOUT_ENV, "900"))
+    except ValueError:
+        timeout = 900.0
+    faulthandler.dump_traceback_later(max(30.0, timeout - 30.0), exit=False)
     result = None
     try:
         suite = unittest.defaultTestLoader.loadTestsFromName(module)
@@ -170,6 +185,7 @@ class Runner:
         base = self.root / module
         env = dict(os.environ)
         env["QT_QPA_PLATFORM"] = "offscreen"
+        env[TIMEOUT_ENV] = f"{self.timeout:g}"
         for var, sub in (("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache"),
                          ("XDG_DATA_HOME", "data"), ("XDG_RUNTIME_DIR", "run"), ("TMPDIR", "tmp")):
             path = base / sub
@@ -220,7 +236,7 @@ class Runner:
         info["out"], info["err"] = out.decode(errors="replace"), err.decode(errors="replace")
         if timed_out:
             info["note"] = f"timed out after {self.timeout:g}s"
-            info["result"] = synthetic(module, f"{info['note']}\n" + tail(info["err"] + info["out"]))
+            info["result"] = synthetic(module, f"{info['note']}\n" + tail(info["err"] + info["out"], 150))
             return info
         for line in reversed(info["out"].splitlines()):
             if line.startswith(RESULT_TAG + " "):

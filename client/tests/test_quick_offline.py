@@ -1087,9 +1087,27 @@ class EditingTests(unittest.TestCase):
     def setUp(self):
         self.notices.clear()
 
+    def view_pools(self) -> list:
+        """Every thread pool a background commit may still be running on: each live scene
+        view's, the retired ones, and the module-level glyph and search pools."""
+        pools = [getattr(v, "_pool", None) for v in EditingTests.scene_views(self)]
+        pools += list(scene._retired_pools)
+        pools += [getattr(scene, "_glyph_pool", None), getattr(scene, "_search_pool", None)]
+        unique = []
+        for pool in pools:
+            if pool is not None and all(pool is not p for p in unique):
+                unique.append(pool)
+        return unique
+
     def tearDown(self):
-        self.close_document()
-        self.source.sync.edits.clear()
+        pools = EditingTests.view_pools(self)   # before the views are hidden
+        try:
+            EditingTests.close_document(self)
+        finally:
+            for pool in pools + [p for p in EditingTests.view_pools(self) if all(p is not q for q in pools)]:
+                pool.waitForDone(10000)
+            wait(50)                            # queued relay deliveries run before the clear
+            self.source.sync.edits.clear()
 
     def editing(self) -> bool:
         return self.app.singletons.user_info.property("featureToggles")["clientEdit"]
@@ -1663,7 +1681,8 @@ class PenTests(unittest.TestCase):
         onboarding = self.qml("OnboardingClientEdit_")
         if onboarding.property("visible"):
             QMetaObject.invokeMethod(onboarding, "navDone")
-            self.assertTrue(self.wait_for(lambda: not onboarding.property("visible")))
+            self.assertTrue(self.wait_for(lambda: not onboarding.property("visible")),
+                            getattr(self, "notices", None))
         return view
 
     def pens(self, view):
@@ -1777,7 +1796,7 @@ class PenTests(unittest.TestCase):
         self.close_document()
         view = self.open_document(self.THROWAWAY, self.PAGE1)
         tools = self.pens(view).tools
-        self.assertTrue(self.wait_for(lambda: self.pens(view).toolbar.property("visible")))
+        self.assertTrue(self.wait_for(lambda: self.pens(view).toolbar.property("visible")), self.notices)
         self.assertEqual([t["key"] for t in tools.property("tools")],
                          ["fineliner", "ballpoint", "marker", "pencil", "mechanical_pencil", "paintbrush",
                           "highlighter", "calligraphy", "shader", "eraser", "erase_section"])
@@ -1790,7 +1809,8 @@ class PenTests(unittest.TestCase):
         self.click(self.toolbar_item(view, "penTool_fineliner"))
         self.assertTrue(tools.property("active"))
         self.assertEqual(tools.property("tool"), "fineliner")
-        self.assertTrue(self.wait_for(lambda: self.toolbar_item(view, "penOptions").property("visible")))
+        self.assertTrue(self.wait_for(lambda: self.toolbar_item(view, "penOptions").property("visible")),
+                        self.notices)
         self.click(self.toolbar_item(view, "penSize_3"))
         self.click(self.toolbar_item(view, "penColor_blue"))
         self.assertEqual((tools.property("size"), tools.property("color")), (3, "blue"))
@@ -1865,7 +1885,8 @@ class PenTests(unittest.TestCase):
         from viewer import rm_stroke
         from viewer.rm_parser import Color
         line = self.strokes()[-1].line
-        self.assertEqual((line.tool, line.color, line.thickness_scale), (rm_stroke.FINELINER_V2, int(Color.RED), 1.0))
+        self.assertEqual((line.tool, line.color, line.thickness_scale), (rm_stroke.FINELINER_V2, int(Color.RED), 1.0),
+                         self.notices)
         self.assertEqual(real_warnings(self.app.warnings), [])
 
     def test_drawing_erasing_undo_and_redo(self):
@@ -1882,24 +1903,26 @@ class PenTests(unittest.TestCase):
         from viewer import rm_stroke
         from viewer.rm_parser import Color
         self.assertEqual((drawn.line.tool, drawn.line.color, drawn.line.thickness_scale),
-                         (rm_stroke.BALLPOINT_V2, int(Color.RED), 2.0))
+                         (rm_stroke.BALLPOINT_V2, int(Color.RED), 2.0), self.notices)
         xs = [p.x for p in drawn.line.unpacked()]
         self.assertAlmostEqual(min(xs), -300.0, delta=3)
         self.assertAlmostEqual(max(xs), -10.0, delta=3)
         # Shown at once, then drawn by the page itself.
-        self.assertTrue(self.wait_for(lambda: not self.pens(view).surface._previews))
-        self.assertTrue(self.wait_for(lambda: controller.property("undoAvailable")))
+        self.assertTrue(self.wait_for(lambda: not self.pens(view).surface._previews), self.notices)
+        self.assertTrue(self.wait_for(lambda: controller.property("undoAvailable")), self.notices)
         # A second stroke, then the eraser across both.
         self.drag(view, [(-300.0 + 10 * n, 700.0) for n in range(30)])
         self.assertTrue(self.wait_for(lambda: len(self.strokes()) == len(before) + 2), self.notices)
         self.click(self.toolbar_item(view, "penTool_eraser"))
-        self.drag(view, [(-150.0, 550.0 + 10 * n) for n in range(25)])
+        # x = -145, midway between the strokes' points (x = -300 + 10n): the 20-wide band's
+        # edges (-155, -135) cannot sit on a point after window-pixel rounding.
+        self.drag(view, [(-145.0, 550.0 + 10 * n) for n in range(25)])
         self.assertTrue(self.wait_for(lambda: len(self.strokes()) == len(before) + 4), self.notices)
         self.assertEqual([type(e).__name__ for e in self.pending() if type(e).__name__ != "ToolSettings"],
                          ["StrokeAdd", "StrokeAdd", "StrokeErase"])
         erased = self.strokes()
         # Ctrl+Z puts both strokes back whole; again, the second stroke goes.
-        self.assertTrue(self.wait_for(lambda: controller.property("undoAvailable")))
+        self.assertTrue(self.wait_for(lambda: controller.property("undoAvailable")), self.notices)
         self.keys(Qt.Key.Key_Z)
         self.assertTrue(self.wait_for(lambda: len(self.strokes()) == len(before) + 2), self.notices)
         self.assertEqual(sorted(s.line.points for s in self.strokes()[-2:]),
@@ -1910,16 +1933,17 @@ class PenTests(unittest.TestCase):
         self.assertTrue(self.wait_for(lambda: len(self.strokes()) == len(before) + 1), self.notices)
         # Redo twice (the platform's Redo key: Ctrl+Shift+Z on the desktop, Ctrl+Y offscreen):
         # the stroke back, then the eraser's pieces again.
-        self.assertTrue(self.wait_for(lambda: controller.property("redoAvailable")))
+        self.assertTrue(self.wait_for(lambda: controller.property("redoAvailable")), self.notices)
         self.redo_key()
         self.assertTrue(self.wait_for(lambda: len(self.strokes()) == len(before) + 2), self.notices)
         self.redo_key()
         self.assertTrue(self.wait_for(lambda: len(self.strokes()) == len(erased)), self.notices)
         self.assertEqual(sorted(s.line.points for s in self.strokes()), sorted(s.line.points for s in erased))
-        self.assertTrue(self.wait_for(lambda: not controller.property("redoAvailable")))   # set once the page is shown again
+        self.assertTrue(self.wait_for(lambda: not controller.property("redoAvailable")),   # set once the page is shown again
+                        self.notices)
         # Undo all the way: the page as the tablet left it; the tablet's stroke untouched.
         for _ in range(3):
-            self.assertTrue(self.wait_for(lambda: controller.property("undoAvailable")))
+            self.assertTrue(self.wait_for(lambda: controller.property("undoAvailable")), self.notices)
             self.keys(Qt.Key.Key_Z)
             wait(200)
         self.assertTrue(self.wait_for(lambda: [s.line for s in self.strokes()] == [b.line for b in before]),
@@ -1955,8 +1979,8 @@ class PenTests(unittest.TestCase):
         # A Fineliner straight line thins to its two ends; 4 units off level snaps it flat.
         self.assertEqual(line.tool, rm_stroke.FINELINER_V2)
         self.assertEqual(len(points), 2)
-        self.assertEqual(points[0].y, points[1].y)
-        self.assertEqual((points[0].x, points[0].y), (round(points[0].x), round(points[0].y)))
+        self.assertEqual(points[0].y, points[1].y, self.notices)
+        self.assertEqual((points[0].x, points[0].y), (round(points[0].x), round(points[0].y)), self.notices)
         self.assertAlmostEqual(points[0].x, -300.0, delta=3)
         self.assertAlmostEqual(points[1].x, 100.0, delta=3)
         self.assertEqual(self.notices, [])
@@ -1976,7 +2000,7 @@ class PenTests(unittest.TestCase):
         self.stylus(QEvent.Type.TabletRelease, at(250.0, 900.0), 0.0)
         self.assertTrue(self.wait_for(lambda: len(self.strokes()) == before + 1), self.notices)
         pressures = [p.pressure for p in self.strokes()[-1].line.unpacked()]
-        self.assertLess(pressures[0], pressures[-1])            # not the mouse's 0.7 throughout
+        self.assertLess(pressures[0], pressures[-1], self.notices)          # not the mouse's 0.7 throughout
         # With a tool in hand, a stylus tap on the toolbar switches tools: it is not taken as a stroke.
         self.stylus_tap(self.toolbar_item(view, "penTool_marker"))
         self.assertEqual((tools.property("active"), tools.property("tool")), (True, "marker"))
@@ -1998,27 +2022,39 @@ class PenTests(unittest.TestCase):
         content = json.loads(self.source.blob(doc, f"{self.THROWAWAY}.content"))
         typed = rm_text.edit_text(page(stroke((1, 15))), author=bytes(16),
                                   change=lambda d, clock: d.insert(0, "agenda", clock))
-        for rm in (page(stroke((1, 15)), extra=root_text([], [])), typed):     # an empty text box; real text
-            self.cloud.put_item(self.THROWAWAY, doc.metadata.raw, content, {f"{self.THROWAWAY}/{self.PAGE1}.rm": rm})
-            self.source.refresh()
-            try:
-                view = self.open_document(self.THROWAWAY, self.PAGE1)
-                before = len(self.strokes())
-                self.click(self.toolbar_item(view, "penTool_ballpoint"))
-                self.drag(view, [(-300.0 + 10 * n, 600.0) for n in range(20)])
-                self.assertTrue(self.wait_for(lambda: len(self.strokes()) == before + 1), self.notices)
-                self.click(self.toolbar_item(view, "penTool_eraser"))
-                self.drag(view, [(-200.0, 560.0 + 10 * n) for n in range(9)])
-                self.assertTrue(self.wait_for(lambda: len(self.strokes()) == before + 2), self.notices)
-                self.assertEqual(self.notices, [])
-                shown = self.source.staged(self.source.sync.tree.get(self.THROWAWAY)).page(self.PAGE1)
-                self.assertEqual(rm_text.page_text(shown).text, rm_text.page_text(rm).text)      # the text untouched
-            finally:
-                self.close_document()
-                self.source.sync.edits.clear()
         from test_edits_offline import drawn_page
-        self.cloud.put_item(self.THROWAWAY, doc.metadata.raw, content, {f"{self.THROWAWAY}/{self.PAGE1}.rm": drawn_page()})
-        self.source.refresh()
+        try:
+            for rm in (page(stroke((1, 15)), extra=root_text([], [])), typed):     # an empty text box; real text
+                self.cloud.put_item(self.THROWAWAY, doc.metadata.raw, content, {f"{self.THROWAWAY}/{self.PAGE1}.rm": rm})
+                self.source.refresh()
+                try:
+                    view = self.open_document(self.THROWAWAY, self.PAGE1)
+                    before = len(self.strokes())
+                    self.click(self.toolbar_item(view, "penTool_ballpoint"))
+                    self.drag(view, [(-300.0 + 10 * n, 600.0) for n in range(20)])
+                    drawn = self.wait_for(lambda: len(self.strokes()) == before + 1)
+                    self.assertTrue(drawn, f"{len(self.strokes()) - before} new strokes; notices {self.notices}")
+                    self.click(self.toolbar_item(view, "penTool_eraser"))
+                    # Midway between the stroke's points (x = -300 + 10n): the 20-wide band's
+                    # edges (-205, -185) cannot land on a point after rounding to window
+                    # pixels (an edge exactly on one counts as outside, cutting it in 3).
+                    self.drag(view, [(-195.0, 560.0 + 10 * n) for n in range(9)])
+                    cut = self.wait_for(lambda: len(self.strokes()) == before + 2)
+                    self.assertTrue(cut, f"{len(self.strokes()) - before} new strokes; notices {self.notices}")
+                    self.assertEqual(self.notices, [])
+                    shown = self.source.staged(self.source.sync.tree.get(self.THROWAWAY)).page(self.PAGE1)
+                    self.assertEqual(rm_text.page_text(shown).text, rm_text.page_text(rm).text)      # the text untouched
+                finally:
+                    self.close_document()
+                    self.source.sync.edits.clear()
+        finally:
+            # Always put the shared page back, also when the test failed (a document that was
+            # never opened is fine: close_document does nothing then).
+            self.close_document()
+            self.source.sync.edits.clear()
+            self.cloud.put_item(self.THROWAWAY, doc.metadata.raw, content,
+                                {f"{self.THROWAWAY}/{self.PAGE1}.rm": drawn_page()})
+            self.source.refresh()
         self.assertEqual(real_warnings(self.app.warnings), [])
 
     def test_text_mode_without_typing_leaves_no_text_box(self):
@@ -2031,21 +2067,21 @@ class PenTests(unittest.TestCase):
         self.assertTrue(self.document_view_text_mode())
         wait(1500)                                              # past the pause after which typing is kept
         self.qml("DocumentView_").setProperty("textMode", False)
-        self.assertTrue(self.wait_for(lambda: view.text_session is None))
+        self.assertTrue(self.wait_for(lambda: view.text_session is None), self.notices)
         wait(300)
         self.assertEqual(self.pending(), [])
         # The Text button's way in and out again, then the document closed: still nothing.
         self.qml("DocumentView_").setProperty("textMode", True)
-        self.assertTrue(self.wait_for(lambda: view.text_session is not None))
+        self.assertTrue(self.wait_for(lambda: view.text_session is not None), self.notices)
         wait(1500)
         self.qml("DocumentView_").setProperty("textMode", False)
-        self.assertTrue(self.wait_for(lambda: view.text_session is None))
+        self.assertTrue(self.wait_for(lambda: view.text_session is None), self.notices)
         self.close_document()
         wait(300)
         self.assertEqual(self.pending(), [])
         from viewer import rm_text
         doc = self.source.sync.tree.get(self.THROWAWAY)
-        self.assertIsNone(rm_text.page_text(self.source.staged(doc).page(self.PAGE1)))
+        self.assertIsNone(rm_text.page_text(self.source.staged(doc).page(self.PAGE1)), self.notices)
         self.assertEqual(real_warnings(self.app.warnings), [])
 
     def document_view_text_mode(self) -> bool:
@@ -2057,7 +2093,7 @@ class PenTests(unittest.TestCase):
         self.qml("DocumentView_").setProperty("textMode", True)
         self.assertTrue(self.wait_for(lambda: view.text_session is not None), self.notices)
         tools.chooseTool("marker")
-        self.assertTrue(self.wait_for(lambda: not self.document_view_text_mode()))
+        self.assertTrue(self.wait_for(lambda: not self.document_view_text_mode()), self.notices)
         self.qml("DocumentView_").setProperty("selectionMode", True)
         self.assertFalse(tools.property("active"))
         self.qml("DocumentView_").setProperty("selectionMode", False)
