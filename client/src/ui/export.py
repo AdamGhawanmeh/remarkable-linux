@@ -339,7 +339,40 @@ def _highlight_annotations(writer: PdfWriter, page: PageObject, item: _Placed,
     page[NameObject("/Annots")] = annots
 
 
-def _assemble(layers: bytes, placed: list[_Placed], title: str, out: BinaryIO, password: str = "") -> None:
+def source_security(reader: PdfReader | None) -> tuple[str, int] | None:
+    """The source PDF's own security handler as (pypdf algorithm name, /P), or None when
+    there is no readable encrypted source. 3.29's PdfExporter::endExport saves with
+    FPDF_NO_INCREMENTAL when protection is kept (FPDF_REMOVE_SECURITY otherwise), so the
+    source's encryption stays: /V1 or /R2 -> RC4-40, /V2 /R3 (or V4 with a /V2 crypt
+    filter) -> RC4-128, V4 AESV2 -> AES-128, V5 /R5 -> AES-256-R5, V5 /R6 -> AES-256."""
+    if reader is None or not reader.is_encrypted:
+        return None
+    try:
+        def field(dictionary, key, default=None):      # dict.get does not resolve indirect objects
+            value = dictionary[key] if key in dictionary else default
+            return value.get_object() if hasattr(value, "get_object") else value
+
+        entry = reader.trailer["/Encrypt"].get_object()
+        version, revision = int(field(entry, "/V", 0)), int(field(entry, "/R", 0))
+        permissions = int(field(entry, "/P"))
+        if version == 1 or revision == 2:
+            return "RC4-40", permissions
+        if version == 2 or revision == 3:
+            return "RC4-128", permissions
+        if version == 4:
+            filters = field(entry, "/CF", {})
+            chosen = field(filters, str(field(entry, "/StmF", "/Identity")), {})
+            method = field(chosen, "/CFM", "")
+            return ("AES-128" if method == "/AESV2" else "RC4-128"), permissions
+        if version == 5:
+            return ("AES-256-R5" if revision == 5 else "AES-256"), permissions
+    except Exception as err:           # a handler pypdf could decrypt but this cannot describe
+        log.warning("cannot read the source PDF's security handler (%s: %s)", type(err).__name__, err)
+    return None
+
+
+def _assemble(layers: bytes, placed: list[_Placed], title: str, out: BinaryIO, password: str = "",
+              security: tuple[str, int] | None = None) -> None:
     overlay = PdfReader(io.BytesIO(layers))
     writer = PdfWriter()
     for index, item in enumerate(placed):
@@ -358,7 +391,16 @@ def _assemble(layers: bytes, placed: list[_Placed], title: str, out: BinaryIO, p
         _highlight_annotations(writer, page, item, ctm, box[3])
     writer.add_metadata({"/Title": title, "/Creator": "reMarkable for Linux"})
     if password:                    # ExportDialog's "Keep password protection"
-        writer.encrypt(user_password=password, algorithm="AES-256")
+        if security is not None:
+            # The source's own handler: algorithm and /P as it had them, the user password
+            # as given. [I] Its owner password cannot be recovered from the file, so the
+            # user password is used for both (pypdf's default).
+            algorithm, permissions = security
+            writer.encrypt(user_password=password, algorithm=algorithm, permissions_flag=permissions)
+        else:
+            # No source handler to keep (a notebook, an unencrypted or unreadable source
+            # PDF): AES-256 [I].
+            writer.encrypt(user_password=password, algorithm="AES-256")
     writer.write(out)
 
 
@@ -370,7 +412,8 @@ def export_pdf(pages: DocumentPages, path: str | Path, *,
     """Write every page of `pages`, or those at `indexes` in that order, to a PDF at
     `path`; returns the path. `progress(done, total)` follows each page drawn; whatever
     it raises stops the export before anything is written. `password`: the PDF written
-    is protected with it (AES-256), as the app keeps a protected PDF's protection.
+    is protected with it by the source PDF's own security handler (algorithm and
+    permissions kept; AES-256 when there is none), as the app keeps a protected PDF's protection.
     `annotate`: the Experimental/AnnotatePdfs setting (annotate_pdfs_enabled): text
     highlights become /Highlight annotations instead of Darken rectangles."""
     path = Path(path)
@@ -387,7 +430,8 @@ def export_pdf(pages: DocumentPages, path: str | Path, *,
     partial = path.with_name(path.name + ".part")
     try:
         with open(partial, "wb") as out:
-            _assemble(layers, placed, pages.doc.name, out, password)
+            _assemble(layers, placed, pages.doc.name, out, password,
+                      source_security(reader) if password else None)
         os.replace(partial, path)
     except BaseException:
         partial.unlink(missing_ok=True)

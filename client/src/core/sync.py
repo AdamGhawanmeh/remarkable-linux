@@ -1054,6 +1054,54 @@ class SyncClient:
             raise SyncError("JSON parse error: \"missingFiles\" is not an array in check missing files")
         return [h for h in missing if isinstance(h, str)]
 
+    def logout_check(self) -> dict:
+        """The check-files pass of a logout sync (3.29 RequestMissingHashesAction::run with
+        isLogout: "Logout request - checking {} entries"): for every entry of the root
+        index plus "root", POST /sync/v3/check-files with the entry's hashes (its index
+        hash and every file hash of its index; "root": the root index hash) and reason
+        "Logout", then upload again the blobs the cloud reports missing. Cached indexes
+        only: 3.29 defers downloads during a logout sync. One entry's failed check is
+        logged and the others go on; an upload error propagates, as in a refresh.
+
+        The Archive reason (a non-empty archive set) is not used: this client has no
+        archive/offload feature. Every entry of the held root index counts as on the
+        server [I]: 3.29 skips ids its server tree lacks ("Entry {} not in server -
+        nothing to check"), and this client holds no other tree than the last refresh's.
+
+        Returns {"checked": entries sent, "missing": hashes reported, "reuploaded": n,
+        "not_found": n}. Nothing is sent when the library has no root (not ready)."""
+        summary = {"checked": 0, "missing": 0, "reuploaded": 0, "not_found": 0}
+        with self._busy:
+            if self.root is None or not self.root.hash or self.root_index is None:
+                log.info("logout sync request ignored - library not ready")
+                return summary
+            entries = list(self.root_index.entries)
+            log.info("Logout request - checking %d entries", len(entries) + 1)
+            jobs: list[tuple[str, list[str]]] = []
+            for entry in entries:
+                hashes = [entry.hash]
+                try:
+                    doc_index = self.get_index(entry.hash, f"{entry.id}.docSchema", cached_only=True)
+                    hashes += [item.hash for item in doc_index.entries]
+                except SyncError:          # NotCachedError, or an unreadable index
+                    pass
+                jobs.append((entry.id, hashes))
+            jobs.append(("root", [self.root.hash]))
+            missing: set[str] = set()
+            for filename, hashes in jobs:
+                try:
+                    reply = self.check_files(list(dict.fromkeys(hashes)), filename, "Logout")
+                except SyncError as err:
+                    log.warning("check-files for %s failed: %s", filename, err)
+                    continue
+                summary["checked"] += 1
+                missing.update(h.lower() for h in reply)
+            summary["missing"] = len(missing)
+            if missing:
+                reuploaded, not_found = self.reupload_missing(missing)
+                summary["reuploaded"], summary["not_found"] = len(reuploaded), len(not_found)
+        return summary
+
     def deleted_immutable_action(self) -> str:
         """The action the cloud last signalled for immutable files gone from disk."""
         stored = (self.state.get("root") or {}).get("deleted_immutable_action")

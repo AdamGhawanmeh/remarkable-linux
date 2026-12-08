@@ -442,8 +442,16 @@ class Account(QObject):
             emit_from_worker(self, self.loggedIn.emit)
         self.pool.start(_Job(job))
 
-    def logout(self, remote: bool = True, after: Callable[[], None] = lambda: None) -> None:
+    def logout(self, remote: bool = True, after: Callable[[], None] = lambda: None,
+               before: Callable[[], None] | None = None) -> None:
+        """`before` (the logout sync, needs the tokens) runs first when the logout is remote;
+        whatever it raises is logged and the logout goes on (3.29 forces the logout)."""
         def job():
+            if remote and before is not None:
+                try:
+                    before()
+                except Exception as err:    # noqa: BLE001 - the logout must not depend on it
+                    log.warning("logout sync failed: %s: %s", type(err).__name__, err)
             try:
                 self.auth.unpair(remote=remote)
                 after()

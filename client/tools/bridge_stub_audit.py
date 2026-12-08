@@ -94,6 +94,14 @@ DOCUMENTED.update({
 SKIPPED_WHOLE = ("DeviceRecovery", "ShareNative", "deleteAccount", "/sync/reports/v1")
 
 
+# qml_callers() matches by member name only; these hits are other things of the same name.
+FALSE_HITS = {
+    "ParagraphStyle.fontSize": "typography.fontSize in Ark controls, not the bridge member",
+    "PlatformHelpers.onCompleted": "Component.onCompleted, not the bridge member",
+    "SceneView.updateFocalPoint": "a QML-local function (DocumentViewport.qml)",
+}
+
+
 def generated_stubs() -> list[tuple[str, str]]:
     from PySide6.QtWidgets import QApplication
     QApplication.instance() or QApplication([])
@@ -174,7 +182,10 @@ def main() -> None:
     rows += [{"kind": "hand-written", "file": f, "class": c, "member": m, "qml": qml_callers(m)}
              for f, c, m in handwritten_noops()]
     for r in rows:
-        r["why"] = DOCUMENTED.get(f"{r['class']}.{r['member']}", "")
+        key = f"{r['class']}.{r['member']}"
+        r["why"] = DOCUMENTED.get(key, "")
+        if key in FALSE_HITS:
+            r["qml"] = []
     if "--json" in sys.argv:
         print(json.dumps(rows, indent=1))
         return

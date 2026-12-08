@@ -444,6 +444,9 @@ class StubTests(unittest.TestCase):
                      "purgeThumbnails", "scrollPosition", "setViewBackgroundFilter", "openFileChooser",
                      "setInhibitSleep", "image", "shouldShowWhatsNew"):
             self.assertFalse(any(r.endswith("." + name) for r in rows), name)
+        self.assertEqual(sorted(audit.FALSE_HITS), ["ParagraphStyle.fontSize", "PlatformHelpers.onCompleted",
+                                                    "SceneView.updateFocalPoint"])
+        self.assertTrue(set(audit.FALSE_HITS) <= set(audit.DOCUMENTED))
         architecture = (HERE.parents[1] / "ARCHITECTURE.md").read_text()
         missing = [m for m in set(audit.SKIPPED) | set(audit.SKIPPED_WHOLE) if m.split(".")[-1] not in architecture]
         self.assertEqual(missing, [])

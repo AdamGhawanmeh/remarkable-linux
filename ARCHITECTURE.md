@@ -388,6 +388,8 @@ Token lifecycle [O]:
   client refuses to sync rather than guess: `core.sync.protocol_refusal` stops a sync
   whose root reply or discovery reply names gentree, or whose root `schemaVersion` is
   not 3 or 4 (`UnsupportedProtocolError`, said in the app, nothing read or written).
+  [O] `addEntrySessionToTransfer` (0x14021ab20, `transfers-and-removal.cpp`) asserts
+  "Gentree is not in production", so 3.29 itself does not run gentree; the refusal matches.
 - `/sync/reports/v1` — sync reports/telemetry.
 - Headers: `rm-filename`, `rm-batch-number`, `rm-sync-id`, `rm-parent-hash`, `rm-path`,
   `rm-expect-version`, `rm-sha256-mismatch`, `rm-recovered-{missing,empty}-hash`;
@@ -905,8 +907,38 @@ Tests: `client/tests/test_outgoing_sync_offline.py`, all over the fake cloud
     0x141018b88.
 - The reply's `missingFiles` array is the answer ("JSON parse error {} in check missing
   files").
-- The caller and what 3.29 does with the answer were not traced [I]. The client
-  implements the request as a helper only and does not call it in sync.
+- **When it is sent** [O, read 2026-12-08: `RequestMissingHashesAction` run 0x1401f77f0,
+  addCheckMissingHashJobsForEntry 0x1401f7ed0, job factory 0x1401fa0c0, connect
+  0x1401f8120]. Only for a **logout** or an **archive** request:
+  - the sync request's isLogout byte (read 0x1401b92f0) set: "Logout request - checking
+    {} entries", ids = every entry of the tree plus `root`, reason 1 (Logout);
+  - else the request's archive set non-empty: those ids, reason 2 (Archive);
+  - else (reason 0, Other) **no check-files request is made**.
+
+  Per id: an id the server tree lacks logs "Entry {} not in server - nothing to check" and
+  is skipped; otherwise one job ("adding check files job for: {} num: {}") whose
+  finished signal goes to `onMissingHashesAvailable` (0x1401f8900) — the same handler as
+  `GET /missing`: every node of that entry (all entries for an empty id) whose hash the
+  reply lists gets marker 0x800 (uploaded again); unmatched hashes log " - did not find
+  missing hashes: {}". After the check-files jobs, `GET /missing` runs as below when the
+  root reply's `hasMissingHashes` is set.
+- **The logout sync** [O]: `LogoutHandler::logout` (`logouthandler.cpp`, 0x14011e920,
+  "Logout requested") notifies its listeners; `requestLogoutSync` (0x140137f80,
+  `document-sync-interface-helper.cpp`) logs "logout sync request ignored - library not
+  ready" when the library is not loaded, else "logout sync requested", sets isLogout
+  (0x1401b92e0) and starts a sync (0x140137ec0). During it downloads are deferred
+  (" - deferring download of {} logout={} used budget={}", 0x140244365). A logout that
+  goes ahead while that sync still runs logs "Forced logout, sync is still running" and
+  stops it (0x140120cf0). The archive set comes from the tablet's archive (offload)
+  action, which this client does not have.
+- **The client** (`SyncClient.logout_check`, run by `QuickApp._logout_sync` on the Account
+  worker before the device delete): pending uploads finish, then one check-files per
+  root-index entry (its index hash and its cached index's file hashes, no downloads) and
+  one for `root`, reason "Logout"; the missing hashes go through `reupload_missing`. A
+  failed check or upload is logged and the logout goes on. Deviations [I]: every entry of
+  the held root index counts as on the server (no "not in server" skip); missing hashes
+  are re-uploaded once over the whole tree rather than marked per entry; the logout waits
+  for the client's workers instead of forcing a running sync to stop; no Archive reason.
 
 **`deletedImmutableAction`** [O, `build-local-tree.cpp` checkFileIntegrity 0x14025eef0]:
 - The immutable files are an entry's `{id}.pdf` and `{id}.epub` (UTF-16 suffixes at
@@ -923,7 +955,8 @@ Tests: `client/tests/test_outgoing_sync_offline.py`, all over the fake cloud
     download) is set, so the file is fetched again.
 - A *changed* (not deleted) immutable file logs "Local immutable file changed:{}" and is
   reported as kind 6; the policy does not apply to it.
-- The default before any cloud hint was not traced; the client uses None [I].
+- The default before any cloud hint was not traced; the client uses None [I]
+  (the Settings ctor near 0x14100ed90 was not read).
 
 **The client** (`client/src/core/sync.py`):
 - `RootInfo` keeps `has_missing_hashes` and `deleted_immutable_action`.
@@ -1909,6 +1942,13 @@ from its first point, the pen then drags only its end, and on release the straig
 line goes through the usual RDP thinning and is kept as one StrokeAdd. Points are placed
 along the segment by the length drawn up to them, as 0x14046be20 does, not projected.
 **Deviation**: shapes (types 2–5) are not made, as their recogniser is not in this binary.
+**Go/no-go (P8, 2026-12-08): no-go** [O]. The only caller of `ShapesOverlay::updateImage`
+(0x140462fa0) is its moc `qt_static_metacall` (0x1403c9210, method 1), so it is invoked
+from QML only, and no shipped QML creates a `ShapesOverlay`; the RTTI has no shape scene
+item (`.?AVShapesOverlay@@` is the only shape class) — a shape is committed as an ordinary
+line. Types 2–5 would need the gestureData (`type`, `line`, `bounds`) of a recogniser that
+this build does not contain, so anything beyond the Line case would be invented, not
+ported. Kept as the deviation above.
 
 Not traced yet: sync upload rules (`insertItemsAtCursorPosition`, paste in text mode, is
 §5.13), which tablet operation writes a moved stroke with one generation of ids, and the tablet-side
@@ -2045,7 +2085,11 @@ rasteriser (0x140b19420) calls the fill per span.
   fraction of the integer pixel coordinate; a painter that is not a 32-bit QImage gets the
   page-resolution image scaled (grain scales with it); the 32-bit path is not dithered; SVG export embeds these strokes as PNG images (the Shader's under
   `mix-blend-mode:multiply`), and the PDF export draws them as images too.
-Not 1:1 here: typed-text font sizes (`crdt::TextProperties::FontSize`). The typed-text
+Not 1:1 here: typed-text font sizes (`crdt::TextProperties::FontSize`) [I]. The string
+0x140d65a09 is a metatype name with no xrefs [O]; the validated `fontSize` key
+(0x140a8e190, checked by 0x140a8e280: int > 0) belongs to the separate JSON text-overlay
+API below, not to the CRDT property [O]. The TextProperties variant switch in the
+0x0E/0x0F reader was not found. The typed-text
 fonts are the proprietary reMarkable Sans and reMarkable Serif Small, embedded in the exe;
 they are not extracted or redistributed.
 
@@ -3177,8 +3221,15 @@ or `invalidPassword`. Deviations: the password is kept until the app quits or lo
 not 30 s (the client opens a PDF again for every view, thumbnail and export job, where
 the app keeps its unlocked PDFium document); an uncached PDF is not downloaded to find
 out whether it is locked. Export: ExportDialog's password opens the source, and "keep
-password protection" encrypts the exported PDF with it (pypdf, AES-256) [I: the app's
-encryption scheme is not traced].
+password protection" keeps the source's own protection [O: pdfexporter endExport
+0x14059f4f0 saves with `FPDF_SaveAsCopy(doc, writer, 3 − flag[+0x125])`: 3
+(FPDF_REMOVE_SECURITY) by default, 2 (FPDF_NO_INCREMENTAL) with the flag, which keeps the
+source's security handler; PDFium has no call that adds new encryption. That +0x125 is
+the "Keep password protection" choice is [I]]. The
+client re-encrypts with the source's algorithm (RC4-40/128, AES-128, AES-256 R5/R6 from
+its `/Encrypt`) and `/P` permissions, user password = the one given. Deviations [I]: the
+owner password cannot be recovered, so it is the user password (pypdf's default); a
+notebook export has no source handler and uses AES-256.
 
 ### 5.11 PDF/EPUB text highlights erased; typed text on PDF/EPUB documents
 

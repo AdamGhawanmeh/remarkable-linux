@@ -273,7 +273,26 @@ class QuickApp:
         """PlatformApp.logout: delete this device on the server and forget the tokens and
         the cached library ("Logging out will remove all documents from this app")."""
         self._go_offline()
-        self.account.logout(remote=not self.source.cached_only, after=self._forget_library)
+        # _go_offline() only stops screen sharing and suspends the notifications-driven
+        # syncs: the sync client's HTTP stays usable, so the check runs on the worker
+        # before the tokens are dropped.
+        remote = not self.source.cached_only
+        self.account.logout(remote=remote, after=self._forget_library,
+                            before=self._logout_sync if remote else None)
+
+    def _logout_sync(self) -> None:         # on the Account worker thread
+        """DocumentSyncInterfaceHelper::requestLogoutSync: pending edits go up first, then
+        the check-files pass of a logout sync. Ignored when the library is not ready."""
+        sync = getattr(self.source, "sync", None)
+        root = getattr(sync, "root", None)
+        if sync is None or root is None or not root.hash:
+            log.info("logout sync request ignored - library not ready")
+            return
+        self.outgoing.wait()
+        self.syncer.wait()
+        self.mutator.wait()
+        log.info("logout sync requested")
+        log.info("logout sync: %s", sync.logout_check())
 
     def _forget_library(self) -> None:          # on the Account worker thread
         self.outgoing.wait()
