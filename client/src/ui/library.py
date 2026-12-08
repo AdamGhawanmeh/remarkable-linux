@@ -1854,8 +1854,7 @@ class LibrarySource:
         document_files(doc, self.sync.edits.of(doc.id) + [e for e, _ in edits], lambda name: self.blob(doc, name),
                        lambda e: new[id(e)] if id(e) in new else self.sync.edits.data(e), self.sync.author(),
                        lambda sha: kept[sha] if sha in kept else self.sync.edits.file(sha))
-        for edit, data in edits:
-            self.sync.edits.add(edit, data)
+        self.sync.edits.add_all(edits)      # one ledger write: no reader sees a create without its inserts
         with self._lock:
             self._scenes.clear()
             self._staged.clear()

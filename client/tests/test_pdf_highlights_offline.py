@@ -497,10 +497,11 @@ class QmlTests(unittest.TestCase):
                         (view.text_session.cursor if view.text_session else None))
         # Kept as a pending text edit of the inserted page.
         dv.setProperty("textMode", False)
-        self.assertTrue(self.wait_for(lambda: any(type(e).__name__ == "TextEdit"
-                                                  for e in self.source.sync.edits.of(HL_DOC))), self.notices)
-        page = self.source.staged(self.source.sync.tree.get(HL_DOC)).page(P1)
-        self.assertEqual(parse(page).text.text, "hello world")
+        def kept_text():
+            data = self.source.staged(self.source.sync.tree.get(HL_DOC)).page(P1)
+            return parse(data).text.text if data is not None else None
+        self.assertTrue(self.wait_for(lambda: kept_text() == "hello world"), self.notices)
+        self.assertEqual(kept_text(), "hello world")
         # At a device pixel ratio of 2 the page paints its text at twice the size, in place.
         boxes = []
         for ratio in (1.0, 2.0):

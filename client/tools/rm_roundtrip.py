@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """The safety net of the page writer (src/viewer/rm_writer.py): run it over real pages.
 
-    client/.venv/bin/python client/tools/rm_roundtrip.py [directory]
+    client/.venv/bin/python client/tools/rm_roundtrip.py [directory] [--jobs N]
+
+--jobs N checks the pages in N worker processes (default: the CPU count, at most 6; 1 runs
+in this process); the counts and the exit status are the same for any N. Files are only
+read.
 
 For every v6 page under the directory (default: the library cache) it checks that
   - the page splits into blocks and joins back to the same bytes;
@@ -38,15 +42,25 @@ It prints counts only, nothing of the pages' content. Exit status 1 if anything 
 
 from __future__ import annotations
 
+import argparse
+import os
 import random
 import re
+import struct
 import sys
+import time
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from viewer import rm_parser, rm_stroke, rm_text, rm_writer as w  # noqa: E402
+
+def f32(x: float) -> float:
+    """x rounded to float32, as the writer stores image vertices."""
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
 
 ORDER = re.compile(r"^UCPSI?M+T?N+[GLXJ]*$")
 LETTER = {0x09: "U", 0x00: "C", 0x0A: "P", 0x0D: "S", 0x0E: "I", 0x01: "M", 0x07: "T", 0x02: "N",
@@ -372,7 +386,7 @@ def check(data: bytes, stats: Counter, skeleton: dict[bytes, str]) -> None:
                 stats["undo: WRONG"] += 1
         after_move, after_delete = rm_parser.parse(moved), rm_parser.parse(deleted)
         shown = [i for i in after_move.placed_images if i.image_ref == key]
-        if (len(shown) != 1 or [tuple(v) for v in shown[0].vertices] != [tuple(map(float, c)) for c in corners]
+        if (len(shown) != 1 or [tuple(v) for v in shown[0].vertices] != [tuple(f32(float(c)) for c in corner) for corner in corners]
                 or len(after_move.placed_images) != len(after.placed_images)
                 or len(after_move.strokes) != len(before.strokes)
                 or any(i.image_ref == key for i in after_delete.placed_images)
@@ -381,24 +395,64 @@ def check(data: bytes, stats: Counter, skeleton: dict[bytes, str]) -> None:
             stats["move/delete: WRONG"] += 1
 
 
-def main() -> int:
-    root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.home() / ".cache" / "remarkable-linux" / "blobs"
+def build_skeleton() -> dict[bytes, str]:
     _, blank = w.split(w.blank_page(AUTHOR))
     names = ["authors", "migration", "page stats", "scene info", "tree move", "root node", "layer node", "layer group item"]
-    skeleton = {b.encode(): n for b, n in zip(blank, names) if n != "authors"}
-    stats: Counter = Counter()
-    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+    return {b.encode(): n for b, n in zip(blank, names) if n != "authors"}
+
+
+def check_path(path: Path, stats: Counter, skeleton: dict[bytes, str]) -> None:
+    """Check one file if it is a v6 page (read-only)."""
+    with path.open("rb") as f:
+        if f.read(len(w.V6_HEADER)) != w.V6_HEADER:
+            return
+    try:
         with path.open("rb") as f:
-            if f.read(len(w.V6_HEADER)) != w.V6_HEADER:
-                continue
-        try:
-            check(path.read_bytes(), stats, skeleton)
-        except Exception as e:  # noqa: BLE001 - a page that breaks the checker is a finding
-            stats[f"page: FAILED ({type(e).__name__}: {re.sub(r'[0-9]+', 'N', str(e))[:80]})"] += 1
+            data = f.read()
+        check(data, stats, skeleton)
+    except Exception as e:  # noqa: BLE001 - a page that breaks the checker is a finding
+        stats[f"page: FAILED ({type(e).__name__}: {re.sub(r'[0-9]+', 'N', str(e))[:80]})"] += 1
+
+
+_SKELETON: dict[bytes, str] = {}
+
+
+def _init_worker() -> None:
+    _SKELETON.update(build_skeleton())
+
+
+def _check_batch(paths: list[Path]) -> Counter:
+    stats: Counter = Counter()
+    for path in paths:
+        check_path(path, stats, _SKELETON)
+    return stats
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Round-trip every cached v6 page through the page writer.")
+    ap.add_argument("root", nargs="?", type=Path, default=Path.home() / ".cache" / "remarkable-linux" / "blobs",
+                    help="directory of pages (default: the library cache)")
+    ap.add_argument("--jobs", type=int, default=min(6, os.cpu_count() or 1),
+                    help="worker processes (default: min(6, CPUs); 1 runs in this process)")
+    args = ap.parse_args()
+    jobs = max(1, args.jobs)
+    started = time.monotonic()
+    paths = sorted(p for p in args.root.rglob("*") if p.is_file())
+    stats: Counter = Counter()
+    if jobs == 1:
+        skeleton = build_skeleton()
+        for path in paths:
+            check_path(path, stats, skeleton)
+    else:
+        batches = [paths[n:n + 50] for n in range(0, len(paths), 50)]
+        with ProcessPoolExecutor(max_workers=jobs, initializer=_init_worker) as pool:
+            for part in pool.map(_check_batch, batches):
+                stats.update(part)
     for name, count in sorted(stats.items()):
         print(f"{count:>9}  {name}")
     bad = sum(c for n, c in stats.items() if any(word in n for word in ("WRONG", "FAILED", "NOT UNDERSTOOD")))
     print("ok" if not bad else f"{bad} problems")
+    print(f"{time.monotonic() - started:.1f}s with {jobs} job{'s' if jobs != 1 else ''}")
     return 1 if bad else 0
 
 

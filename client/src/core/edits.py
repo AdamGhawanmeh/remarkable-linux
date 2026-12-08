@@ -1269,6 +1269,27 @@ class PendingEdits:
         """Keep `edit` (and its files first, so an edit on record always has them): an
         inserted image's file (`data`: its bytes), or the files of pages imported from
         another document (`data`: sha256 -> bytes)."""
+        self.add_all([(edit, data)])
+
+    def add_all(self, items: list[tuple[Edit, object]]) -> None:
+        """Keep several edits (each with its `data`, as in `add`) in ONE change of the
+        file, so a reader sees all of them or none (never a page created but not yet
+        filled)."""
+        if not items:
+            return
+        files: dict[str, bytes] = {}
+        for edit, data in items:
+            files.update(self._files_of(edit, data))
+        with self._changing():
+            for sha, blob in files.items():
+                path = self._file(sha)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(f".{path.name}.tmp")
+                tmp.write_bytes(blob)
+                tmp.replace(path)
+            self._edits.extend(edit for edit, _ in items)      # one write: closes the half-written-batch window
+
+    def _files_of(self, edit: Edit, data) -> dict[str, bytes]:
         files: dict[str, bytes] = {}
         if isinstance(edit, ImageInsert):
             if data is None or hashlib.sha256(data).hexdigest() != edit.sha256 or len(data) != edit.size:
@@ -1282,14 +1303,7 @@ class PendingEdits:
                     if blob is None or hashlib.sha256(blob).hexdigest() != sha or len(blob) != size:
                         raise EditError("an imported page file is not the one the edit describes")
                     files[sha] = blob
-        with self._changing():
-            for sha, blob in files.items():
-                path = self._file(sha)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_name(f".{path.name}.tmp")
-                tmp.write_bytes(blob)
-                tmp.replace(path)
-            self._edits.append(edit)
+        return files
 
     def replace(self, old: list[Edit], edit: Edit) -> None:
         """Forget `old` and keep `edit` in one change of the file (a document's pen

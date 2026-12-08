@@ -185,6 +185,11 @@ class ImageDropTests(unittest.TestCase):
                                  Q_ARG("QVariant", view._tiles.sceneToView(QPointF(scene_x, 700))))
         self.assertTrue(self.wait_for(lambda: len(self.source.sync.edits.all()) > before), self.notices)
         self.assertTrue(self.wait_for(lambda: view._sel is not None))       # selected, as the app selects it
+        # The selection box opens a zero-delay timer after _sel is set (SceneView._open_box:
+        # areaSelected); endItemSelection sooner finds nothing selected in QML and is a no-op.
+        handler = next(o for o in self.window.findChildren(QObject)
+                       if o.metaObject().className().startswith("SceneSelectionHandler"))
+        self.assertTrue(self.wait_for(lambda: handler.property("visible")))
         QMetaObject.invokeMethod(self.qml("DocumentViewport_"), "endItemSelection")
         self.assertTrue(self.wait_for(lambda: view._sel is None and view._content.scene is not None
                                       and len(view._content.scene.placed_images) >= 1))

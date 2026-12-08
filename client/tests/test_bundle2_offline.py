@@ -643,21 +643,73 @@ class Bundle2QmlTests(unittest.TestCase):
         dx, dy = offsets[ANCHORED]
         return 100.25 + dx, -10.0 + dy
 
+    def drag_state(self, view, points) -> dict:
+        """What a drag depends on, for a failure message (synthetic fixture data only)."""
+        scene = view._content.scene if view._content is not None else None
+        tools = self.pens(view).tools
+        try:
+            onboarding = self.qml("OnboardingClientEdit_").property("visible")
+        except StopIteration:
+            onboarding = "none"
+        try:
+            offsets = scene_bridge.anchor_offsets(scene)
+        except Exception as err:        # a diagnostic never hides the failure
+            offsets = f"{type(err).__name__}: {err}"
+        return {"content": view._content is not None, "scene_is_none": scene is None, "offsets": offsets,
+                "drag_points": list(points), "tool": tools._tool.key, "active": tools._active,
+                "available": tools._available, "lasso": tools._lasso, "onboarding_visible": onboarding,
+                "window_active": self.window.isActive()}
+
+    def failure_report(self, at_drag: dict, points) -> str:
+        """The first wait of the Alt-drag test, as one string: every stroke of the page,
+        the pending edits, the pen's state now and when the drag began."""
+        view_now = None
+        try:
+            view_now = self.drag_state(self.scene_views()[0], points)
+        except Exception as err:
+            view_now = f"{type(err).__name__}: {err}"
+        strokes = []
+        try:
+            for x in s.strokes(self.page()):
+                pts = x.line.unpacked()
+                strokes.append((x.parent, x.line.tool, len(pts),
+                                (pts[0].x, pts[0].y) if pts else None, (pts[-1].x, pts[-1].y) if pts else None))
+        except Exception as err:
+            strokes = f"{type(err).__name__}: {err}"
+        return (f"strokes(parent, tool, n, first, last)={strokes}\n"
+                f"pending={[type(e).__name__ for e in self.pending()]}\n"
+                f"at_drag={at_drag}\nnow={view_now}\n"
+                f"notices={list(self.notices)}\nwarnings={tq.real_warnings(self.app.warnings)}")
+
     def test_alt_and_the_stylus_eraser_reach_anchored_strokes(self):
         view = self.open_document(THROWAWAY, PAGE1)
+        # The view's async load is shown and its scene is there before positions are taken.
+        self.assertTrue(self.wait_for(lambda: view._load_shown == view._loads_queued
+                                      and view._content is not None and view._content.scene is not None),
+                        "the page did not settle")
         x, y = self.drawn_at(view)
         self.click(self.toolbar_item(view, "penTool_fineliner"))
-        self.drag(view, [(x, y - 30.0), (x, y), (x, y + 30.0)], Qt.KeyboardModifier.AltModifier)
-        self.assertTrue(self.wait_for(lambda: len(self.anchored_now()) == 2), self.notices)
+        self.assertTrue(self.wait_for(lambda: self.pens(view).tools._active), "the pen tools are not active")
+        points = [(x, y - 30.0), (x, y), (x, y + 30.0)]
+        at_drag = self.drag_state(view, points)
+        self.drag(view, points, Qt.KeyboardModifier.AltModifier)
+        self.assertTrue(self.wait_for(lambda: len(self.anchored_now()) == 2), self.failure_report(at_drag, points))
         [edit] = [e for e in self.pending() if isinstance(e, StrokeErase)]
         self.assertEqual([(a, c) for a, c, _, _ in edit.anchors], [GROUP])
         self.assertEqual({x_.parent for x_ in self.anchored_now()}, {GROUP})
         # One undo step: the stroke back in its group; redo cuts it again.
+        controller = view._controller
+        # The page in the ledger is ahead of the Undo/Redo actions (enabled by the controller's
+        # flags, set on the main thread after the job): a key sooner than the flag is ignored.
+        self.assertTrue(self.wait_for(lambda: controller.property("undoAvailable")), self.notices)
         self.keys(Qt.Key.Key_Z)
         self.assertTrue(self.wait_for(lambda: len(self.anchored_now()) == 1), self.notices)
         self.assertEqual(self.anchored_now()[0].line.move_id, ANCHORED)
+        self.assertTrue(self.wait_for(lambda: controller.property("redoAvailable")), self.notices)
         self.redo_key()
         self.assertTrue(self.wait_for(lambda: len(self.anchored_now()) == 2), self.notices)
+        self.assertTrue(self.wait_for(lambda: controller.property("undoAvailable")
+                                      and not controller.property("redoAvailable")), self.notices)
         self.keys(Qt.Key.Key_Z)
         self.assertTrue(self.wait_for(lambda: len(self.anchored_now()) == 1), self.notices)
         # The stylus's eraser end, a little to the left.
@@ -692,8 +744,12 @@ class Bundle2QmlTests(unittest.TestCase):
         self.assertTrue(self.wait_for(lambda: view.text_session is not None
                                       and view.text_session.stored_style(TASK) == (7, None, None)), self.notices)
         self.assertTrue(self.wait_for(lambda: task() == 7), self.notices)       # kept after a pause
+        self.assertTrue(self.wait_for(lambda: controller.property("undoAvailable")), self.notices)
         self.keys(Qt.Key.Key_Z)
         self.assertTrue(self.wait_for(lambda: task() == 6), self.notices)
+        # The undone text is typed on again (keyActionRunning ends) before Redo is enabled.
+        self.assertTrue(self.wait_for(lambda: controller.property("redoAvailable")
+                                      and not controller.property("keyActionRunning")), self.notices)
         self.redo_key()
         self.assertTrue(self.wait_for(lambda: task() == 7), self.notices)
         self.assertTrue(all(isinstance(e, TextEdit) for e in self.pending()))
