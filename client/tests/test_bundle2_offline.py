@@ -690,7 +690,14 @@ class Bundle2QmlTests(unittest.TestCase):
         x, y = self.drawn_at(view)
         self.click(self.toolbar_item(view, "penTool_fineliner"))
         self.assertTrue(self.wait_for(lambda: self.pens(view).tools._active), "the pen tools are not active")
-        points = [(x, y - 30.0), (x, y), (x, y + 30.0)]
+        # Aim at stored x ~105, not at the stroke's middle (stored 100.25): the drag rounds to
+        # whole window pixels and the 20-wide band could then have its edges at stored 90 and
+        # 110, which are exact points of the fixture's stroke (x = 0..200 step 10) and count as
+        # outside the eraser (half-open), cutting it in 3. Edges at 95 and 115 are midway
+        # between points, so pixel rounding cannot reach one. (x itself stays as it was for
+        # the stylus step below.)
+        drag_x = x + 4.75
+        points = [(drag_x, y - 30.0), (drag_x, y), (drag_x, y + 30.0)]
         at_drag = self.drag_state(view, points)
         self.drag(view, points, Qt.KeyboardModifier.AltModifier)
         self.assertTrue(self.wait_for(lambda: len(self.anchored_now()) == 2), self.failure_report(at_drag, points))
