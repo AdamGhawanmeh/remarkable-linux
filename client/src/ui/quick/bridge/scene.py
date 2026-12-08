@@ -475,7 +475,7 @@ class _RecognitionJob:
                 except Exception:
                     log.exception("handwriting conversion task %d", index)
                     result = hwc.Recognition(error=hwc.ConvertError.Unknown)
-                emit_from_worker(self, lambda i=index, r=result: self._task_done.emit((i, r)))
+                emit_from_worker(self, self._task_done.emit, (index, result))
         pool.start(_Job(work))
 
     def _on_task(self, payload) -> None:
@@ -1066,7 +1066,7 @@ class _SearchController:
         start, only = self._start, bool(page_only)
 
         def report(index: int, results: list) -> None:
-            emit_from_worker(self, lambda: self._pageSearched.emit(generation, index, results))
+            emit_from_worker(self, self._pageSearched.emit, generation, index, results)
 
         def job() -> None:
             pages = None
@@ -1085,7 +1085,7 @@ class _SearchController:
             finally:
                 if pages is not None:
                     pages.close()
-                emit_from_worker(self, lambda: self._searchFinished.emit(generation))
+                emit_from_worker(self, self._searchFinished.emit, generation)
         _searches().start(_Job(job))
 
     def _reset(self, keep_page: bool = False) -> None:
@@ -1957,7 +1957,7 @@ class _SceneView:
                 if pages is not None:
                     pages.close()
                 result = (None, None, None, None, [], err, "")
-            emit_from_worker(self, lambda: self._loaded.emit((number, result)))
+            emit_from_worker(self, self._loaded.emit, (number, result))
         self._pool.start(_Job(job))
 
     def _on_loaded(self, numbered) -> None:
@@ -2127,7 +2127,7 @@ class _SceneView:
             except Exception as err:      # an edit never takes the page view down with it
                 log.exception("putting an image on page %s", page_id)
                 error = f"The image could not be inserted: {type(err).__name__}"
-            emit_from_worker(self, lambda: self._edited.emit((error, select)))
+            emit_from_worker(self, self._edited.emit, (error, select))
         self._pool.start(_Job(job))
 
     def _active_layer(self) -> int:
@@ -2207,7 +2207,7 @@ class _SceneView:
             except Exception:
                 log.exception("selecting text on PDF page %s", pdf_page)
                 found = pdftext.EMPTY
-            emit_from_worker(self, lambda gen=gen, found=found: self._glyphs.emit((gen, found)))
+            emit_from_worker(self, self._glyphs.emit, (gen, found))
 
     def _on_glyphs(self, result) -> None:
         gen, found = result
@@ -2262,7 +2262,7 @@ class _SceneView:
             except Exception as err:
                 log.exception("%s on page %s", what, page_id)
                 error = f"Could not {what}: {type(err).__name__}"
-            emit_from_worker(self, lambda: self._edited.emit((error, None)))
+            emit_from_worker(self, self._edited.emit, (error, None))
         self._pool.start(_Job(job))
 
     def add_layer(self) -> None:
@@ -2653,9 +2653,9 @@ class _SceneView:
                 log.exception("moving the selection on page %s", page_id)
                 error = f"The selection could not be moved: {type(err).__name__}"
             if then is not None:
-                emit_from_worker(self, lambda: self._after_commit(error, moved, then))
+                emit_from_worker(self, self._after_commit, error, moved, then)
             else:
-                emit_from_worker(self, lambda: self._edited.emit((error, None)))
+                emit_from_worker(self, self._edited.emit, (error, None))
         self._pool.start(_Job(job))
 
     def _after_commit(self, error, moved, then) -> None:
@@ -2820,7 +2820,7 @@ class _SceneView:
             except Exception as err:      # an edit never takes the page view down with it
                 log.exception("pasting items at the text cursor on page %s", page_id)
                 error = f"The items could not be pasted: {type(err).__name__}"
-            emit_from_worker(self, lambda: self._text_kept.emit((error, self._after_anchored_paste)))
+            emit_from_worker(self, self._text_kept.emit, (error, self._after_anchored_paste))
         self._pool.start(_Job(job))
 
     def _after_anchored_paste(self) -> None:
@@ -2853,7 +2853,7 @@ class _SceneView:
             except Exception as err:
                 log.exception("deleting the selection on page %s", page_id)
                 error = f"The selection could not be deleted: {type(err).__name__}"
-            emit_from_worker(self, lambda: self._edited.emit((error, None)))
+            emit_from_worker(self, self._edited.emit, (error, None))
         self._pool.start(_Job(job))
 
     def revert_conversion(self, guard) -> None:
@@ -2875,7 +2875,7 @@ class _SceneView:
             except Exception as err:
                 log.exception("putting back the strokes of a selection conversion on page %s", page_id)
                 error = f"The converted strokes were not put back: {type(err).__name__}"
-            emit_from_worker(self, lambda: self._edited.emit((error, None)))
+            emit_from_worker(self, self._edited.emit, (error, None))
         self._pool.start(_Job(job))
 
     # -- pens --
@@ -2938,7 +2938,7 @@ class _SceneView:
             except Exception as err:      # a stroke never takes the page view down with it
                 log.exception("keeping a stroke on page %s", page_id)
                 error = f"The stroke could not be kept: {type(err).__name__}"
-            emit_from_worker(self, lambda: self._pen_done.emit((error, changed, seq)))
+            emit_from_worker(self, self._pen_done.emit, (error, changed, seq))
         self._pool.start(_Job(job))
 
     def _on_pen_done(self, result) -> None:
@@ -2982,7 +2982,7 @@ class _SceneView:
             except Exception as err:
                 log.exception("%s on page %s", "redo" if redo else "undo", page_id)
                 error = f"Could not {'redo' if redo else 'undo'}: {type(err).__name__}"
-            emit_from_worker(self, lambda: self._edited.emit((error, None)))
+            emit_from_worker(self, self._edited.emit, (error, None))
         self._pool.start(_Job(job))
 
     def _update_history(self) -> None:
@@ -3080,7 +3080,7 @@ class _SceneView:
             except Exception as err:      # typing never takes the page view down with it
                 log.exception("opening the text of page %s", page_id)
                 result = (None, f"The text cannot be typed on: {type(err).__name__}")
-            emit_from_worker(self, lambda: self._text_opened.emit(result))
+            emit_from_worker(self, self._text_opened.emit, result)
         self._pool.start(_Job(job))
 
     def _on_text_opened(self, result) -> None:
@@ -3198,7 +3198,7 @@ class _SceneView:
             except Exception as err:
                 log.exception("keeping the text typed on page %s", page_id)
                 error = f"The text could not be kept: {type(err).__name__}"
-            emit_from_worker(self, lambda: self._text_kept.emit((error, then)))
+            emit_from_worker(self, self._text_kept.emit, (error, then))
         self._pool.start(_Job(job))
 
     def _on_text_kept(self, result) -> None:
@@ -3231,7 +3231,7 @@ class _SceneView:
             except Exception as err:
                 log.exception("%s on page %s", "redo" if redo else "undo", page_id)
                 error = f"Could not {'redo' if redo else 'undo'}: {type(err).__name__}"
-            emit_from_worker(self, lambda: self._text_kept.emit((error, self._reopen_text)))
+            emit_from_worker(self, self._text_kept.emit, (error, self._reopen_text))
         self._pool.start(_Job(job))
 
     def _reopen_text(self) -> None:
@@ -3464,7 +3464,7 @@ class _SceneView:
             except EXPECTED_ERRORS as err:
                 log.warning("cannot render page: %s", err)
                 image = None
-            emit_from_worker(self, lambda: self._rendered.emit((image, scale, rect, bounds)))
+            emit_from_worker(self, self._rendered.emit, (image, scale, rect, bounds))
         self._pool.start(_Job(job))
 
     def _on_rendered(self, result) -> None:

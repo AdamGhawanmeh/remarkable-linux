@@ -210,9 +210,9 @@ class DocumentViewer(QWidget):
             try:
                 pages = DocumentPages(source, doc)
             except EXPECTED_ERRORS as err:
-                emit_from_worker(self, lambda: self._opened.emit(token, None, f"{type(err).__name__}: {err}"))
+                emit_from_worker(self, self._opened.emit, token, None, f"{type(err).__name__}: {err}")
                 return
-            emit_from_worker(self, lambda: self._opened.emit(token, pages, ""))
+            emit_from_worker(self, self._opened.emit, token, pages, "")
         self._open_pool.start(_Job(job))
         self.setFocus()
 

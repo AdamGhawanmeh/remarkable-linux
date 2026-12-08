@@ -339,11 +339,11 @@ class OutgoingSync(QObject):
         def job():
             try:
                 done = outbox.push_all(sync, lambda d, sent, total: emit_from_worker(
-                    self, lambda: self._progress.emit(d, sent, total)), settle, skip)
+                    self, self._progress.emit, d, sent, total), settle, skip)
             except Exception as err:        # never lose the worker's result: report it as a failure
                 log.exception("uploading edits")
                 done = ([], [outbox.PushFailed("", outbox.REJECTED, err)])
-            emit_from_worker(self, lambda: self._done.emit(done))
+            emit_from_worker(self, self._done.emit, done)
         self.pool.start(_Job(job))
         return True
 

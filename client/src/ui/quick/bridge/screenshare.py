@@ -50,7 +50,7 @@ class ScreenShareClient(QObject):
                  parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._event.connect(self._handle)
-        self.service = service_factory(lambda e: emit_from_worker(self, lambda: self._event.emit(e))) \
+        self.service = service_factory(lambda e: emit_from_worker(self, self._event.emit, e)) \
             if service_factory else None
         self._room: str | None = None
         self._available = False

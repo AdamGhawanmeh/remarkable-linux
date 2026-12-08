@@ -12,10 +12,10 @@ import http.client
 import logging
 import threading
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import shiboken6
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
+from PySide6.QtCore import QCoreApplication, QObject, QRunnable, Qt, QThread, QThreadPool, Signal, Slot
 from PySide6.QtGui import QImage
 
 from core.auth import AuthClient, AuthError, DeviceRevokedError, NotPairedError, http_error_code, user_agent
@@ -32,16 +32,104 @@ log = logging.getLogger("rm.ui.workers")
 EXPECTED_ERRORS = (SyncError, AuthError, OSError, ValueError)
 
 
-def emit_from_worker(owner: QObject, emit: Callable[[], None]) -> None:
-    """Emit a signal from a worker thread unless `owner` has been deleted meanwhile
-    (e.g. the window was closed while a thumbnail or export was still running)."""
+def _deliver(owner: QObject, fn: Callable[..., Any], args: tuple = ()) -> None:
+    """Run `fn(*args)` unless `owner` was deleted. Always on the GUI thread (or with no
+    application), where owners are also deleted, so check and call cannot race."""
     if not shiboken6.isValid(owner):
         return
     try:
-        emit()
+        fn(*args)
     except RuntimeError:
         if shiboken6.isValid(owner):      # not a deleted-owner race: a real error
             raise
+
+
+class _Relay(QObject):
+    """App-lifetime object on the GUI thread. Workers never touch an owner's signals:
+    they queue (owner, emit) here and the slot runs `emit` on the GUI thread.
+
+    The queued payload holds `owner`'s Python wrapper strongly until delivery. That
+    keeps the wrapper (and a Python-owned C++ object without a parent) alive until
+    the slot has run, then the reference is dropped; nothing is kept beyond that."""
+
+    deliver = Signal(object)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.deliver.connect(self._run, Qt.ConnectionType.QueuedConnection)
+
+    @Slot(object)
+    def _run(self, payload: tuple) -> None:
+        owner, fn, args = payload
+        payload = None
+        _deliver(owner, fn, args)
+
+
+_relay: _Relay | None = None
+_retired: list[_Relay] = []       # relays of an earlier QCoreApplication (tests): never deleted here
+_warned_no_relay = False
+
+
+def _same_thread(a: QThread, b: QThread) -> bool:
+    """Whether two QThread wrappers are the same C++ thread (wrapper identity is not
+    guaranteed to match)."""
+    return shiboken6.getCppPointer(a)[0] == shiboken6.getCppPointer(b)[0]
+
+
+def _on_gui_thread(app: QCoreApplication) -> bool:
+    return _same_thread(QThread.currentThread(), app.thread())
+
+
+def install_relay() -> _Relay | None:
+    """Create the relay (once per QCoreApplication) on the GUI thread; call it at app
+    start. Never created on a worker: connecting a signal there, with the GIL held, can
+    deadlock against Qt's signal-slot mutex. Returns None, and logs, off the GUI thread
+    or without an application."""
+    global _relay
+    app = QCoreApplication.instance()
+    if app is None or not _on_gui_thread(app):
+        log.warning("install_relay() must be called on the GUI thread with an application")
+        return None
+    relay = _relay
+    if relay is not None and shiboken6.isValid(relay) and _same_thread(relay.thread(), app.thread()):
+        return relay
+    if relay is not None:
+        _retired.append(relay)
+    _relay = relay = _Relay()
+    return relay
+
+
+def emit_from_worker(owner: QObject, fn: Callable[..., Any], *args: Any) -> None:
+    """Call `fn(*args)` (usually a bound signal emit) from a worker thread unless
+    `owner` has been deleted meanwhile (e.g. the window was closed while a thumbnail
+    or export was still running).
+
+    `args` are evaluated by the caller, on the worker, at call time; only the final
+    call `fn(*args)` is queued to the GUI thread through the relay. Do NOT pass a
+    lambda: it would run late and see rebound or deleted names (an `except ... as err`
+    variable is gone by then). Compute every value in the argument list instead.
+    On the GUI thread (or with no application) the call runs at once. A worker
+    finding no relay (install_relay() never ran on the GUI thread) calls directly,
+    as before, and logs that once."""
+    global _warned_no_relay
+    app = QCoreApplication.instance()
+    if app is None:
+        _deliver(owner, fn, args)
+        return
+    if _on_gui_thread(app):
+        install_relay()
+        _deliver(owner, fn, args)
+        return
+    relay = _relay
+    if relay is None or not shiboken6.isValid(relay) or not _same_thread(relay.thread(), app.thread()):
+        if not _warned_no_relay:
+            _warned_no_relay = True
+            log.debug("no worker relay installed: emitting from the worker thread directly")
+        _deliver(owner, fn, args)
+        return
+    if not shiboken6.isValid(owner):
+        return
+    relay.deliver.emit((owner, fn, args))
 
 
 class _Job(QRunnable):
@@ -49,6 +137,9 @@ class _Job(QRunnable):
         super().__init__()
         self.fn = fn
         self.setAutoDelete(True)
+        app = QCoreApplication.instance()
+        if app is not None and _on_gui_thread(app):       # jobs are started from the GUI thread
+            install_relay()
 
     def run(self) -> None:
         self.fn()
@@ -125,13 +216,13 @@ class ThumbnailService(QObject):
             with self._lock:
                 self._images[doc.id] = (doc.hash, image)
                 self._pending.discard(doc.id)
-            emit_from_worker(self, lambda: self.ready.emit(doc.id))
+            emit_from_worker(self, self.ready.emit, doc.id)
         except EXPECTED_ERRORS as err:
             log.info("no thumbnail for %s: %s", doc.id, err)
             with self._lock:
                 self._images[doc.id] = (doc.hash, None)
                 self._pending.discard(doc.id)
-            emit_from_worker(self, lambda: self.failed.emit(doc.id, str(err)))
+            emit_from_worker(self, self.failed.emit, doc.id, str(err))
 
     def wait(self, msecs: int = 30000) -> bool:
         return self.pool.waitForDone(msecs)
@@ -157,9 +248,9 @@ class PageRenderer(QObject):
                 scale = width_px / content.frame().width()
                 image = render_content(content, scale, crop="page")
             except EXPECTED_ERRORS as err:
-                emit_from_worker(self, lambda: self.failed.emit(token, str(err)))
+                emit_from_worker(self, self.failed.emit, token, str(err))
                 return
-            emit_from_worker(self, lambda: self.rendered.emit(token, image))
+            emit_from_worker(self, self.rendered.emit, token, image)
         self.pool.start(_Job(job))
 
     def wait(self, msecs: int = 30000) -> bool:
@@ -212,7 +303,7 @@ class Exporter(QObject):
         def report(done: int, total: int) -> None:
             if cancel.is_set():
                 raise ExportCancelled()
-            emit_from_worker(self, lambda: self.progress.emit(done, total))
+            emit_from_worker(self, self.progress.emit, done, total)
 
         def job():
             try:
@@ -245,10 +336,10 @@ class Exporter(QObject):
                 if not isinstance(err, EXPECTED_ERRORS):
                     log.exception("exporting %s to %s", doc.id, path)
                 self.running = False
-                emit_from_worker(self, lambda: self.failed.emit(f"{type(err).__name__}: {err}"))
+                emit_from_worker(self, self.failed.emit, f"{type(err).__name__}: {err}")
                 return
             self.running = False
-            emit_from_worker(self, lambda: self.finished.emit(str(result)))
+            emit_from_worker(self, self.finished.emit, str(result))
         self.pool.start(_Job(job))
         return True
 
@@ -293,21 +384,31 @@ class Mutator(QObject):
             return False
 
         def job():
-            emit_from_worker(self, lambda: self.started.emit(what))
+            emit_from_worker(self, self.started.emit, what)
             try:
                 change(self.source.sync, lambda sent, total: emit_from_worker(
-                    self, lambda: self.progress.emit(what, sent, total)))
+                    self, self.progress.emit, what, sent, total))
                 tree = self.source.sync.tree
             except EXPECTED_ERRORS as err:
                 if quiet:
                     log.warning("%s failed: %s", what, err)
-                    emit_from_worker(self, lambda: after(False))
+                    emit_from_worker(self, after, False)
                 else:
-                    emit_from_worker(self, lambda: (self.failed.emit(f"{what} failed: {err}"), after(False)))
+                    emit_from_worker(self, self._report_failure, f"{what} failed: {err}", after)
                 return
-            emit_from_worker(self, lambda: (self.finished.emit(tree, done), after(True)))
+            emit_from_worker(self, self._report_done, tree, done, after)
         self.pool.start(_Job(job))
         return True
+
+    # GUI-thread steps: emit the signal, then run the caller's `on_done` (two actions in
+    # order, so one named method with eagerly computed arguments).
+    def _report_failure(self, message: str, after: Callable[[bool], None]) -> None:
+        self.failed.emit(message)
+        after(False)
+
+    def _report_done(self, tree: object, message: str, after: Callable[[bool], None]) -> None:
+        self.finished.emit(tree, message)
+        after(True)
 
     def wait(self, msecs: int = 60000) -> bool:
         return self.pool.waitForDone(msecs)
@@ -336,7 +437,7 @@ class Account(QObject):
             try:
                 self.auth.login(code)
             except AuthError as err:
-                emit_from_worker(self, lambda: self.loginFailed.emit(err))
+                emit_from_worker(self, self.loginFailed.emit, err)
                 return
             emit_from_worker(self, self.loggedIn.emit)
         self.pool.start(_Job(job))
@@ -385,18 +486,18 @@ class Syncer(QObject):
         protected = set(self.protect()) if self.protect is not None else set()
 
         def progress(transferred: int, scheduled: int, throttled: bool) -> None:
-            emit_from_worker(self, lambda: self.progress.emit(transferred, scheduled, throttled))
+            emit_from_worker(self, self.progress.emit, transferred, scheduled, throttled)
 
         def job():
             try:
                 tree: DocumentTree = self.source.refresh(progress)
             except (DeviceRevokedError, NotPairedError) as err:
                 self.running, self.last_error = False, err
-                emit_from_worker(self, lambda: self.unauthorized.emit(f"{type(err).__name__}: {err}"))
+                emit_from_worker(self, self.unauthorized.emit, f"{type(err).__name__}: {err}")
                 return
             except EXPECTED_ERRORS as err:
                 self.running, self.last_error = False, err
-                emit_from_worker(self, lambda: self.failed.emit(f"{type(err).__name__}: {err}"))
+                emit_from_worker(self, self.failed.emit, f"{type(err).__name__}: {err}")
                 return
             if self.collect is not None:
                 try:
@@ -404,7 +505,7 @@ class Syncer(QObject):
                 except Exception:          # cleanup never fails a sync  # noqa: BLE001
                     log.exception("post-sync cache cleanup")
             self.running = False
-            emit_from_worker(self, lambda: self.finished.emit(tree))
+            emit_from_worker(self, self.finished.emit, tree)
         self.pool.start(_Job(job))
         return True
 
@@ -436,7 +537,7 @@ class InternetCheck(QObject):
             except (OSError, http.client.HTTPException) as err:
                 log.info("internet check failed: %s: %s", type(err).__name__, err)
                 ok, code = False, http_error_code(err)
-            emit_from_worker(self, lambda: self.finished.emit(ok, code))
+            emit_from_worker(self, self.finished.emit, ok, code)
         self.pool.start(_Job(job))
 
     def wait(self, msecs: int = 60000) -> bool:

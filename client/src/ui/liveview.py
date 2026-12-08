@@ -49,7 +49,7 @@ class LiveViewController(QObject):
     def __init__(self, service_factory: Callable[[Callable[[object], None]], LiveViewService],
                  parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self.service = service_factory(lambda event: emit_from_worker(self, lambda: self._route(event)))
+        self.service = service_factory(lambda event: emit_from_worker(self, self._route, event))
 
     def _route(self, event: object) -> None:          # on the service thread; signals are queued
         if isinstance(event, RoomOffered):

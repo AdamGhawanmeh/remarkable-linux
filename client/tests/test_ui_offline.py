@@ -413,8 +413,10 @@ class WorkerTests(DemoCase):
         self.assertEqual(caught, [])
         live = ThumbnailService(self.source, self.dir / "live", width=100)
         from ui.workers import emit_from_worker
+        def boom():
+            raise RuntimeError("boom")
         with self.assertRaises(RuntimeError):                # real errors still surface
-            emit_from_worker(live, lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+            emit_from_worker(live, boom)
 
     def test_syncer_success_failure_and_single_flight(self):
         syncer = Syncer(self.source)

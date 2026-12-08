@@ -46,7 +46,7 @@ from core.models import DocumentTree
 from ..export import annotate_pdfs_enabled
 from ..library import LibrarySource
 from ..outgoing import EditSettings, OutgoingSync, install_settings_cell
-from ..workers import Account, InternetCheck, Mutator, Syncer
+from ..workers import Account, InternetCheck, Mutator, Syncer, install_relay
 from . import assets
 from .bridge import Singletons, register_types, use_singletons
 from .bridge import toc as toc_bridge
@@ -89,6 +89,7 @@ def configure(application: QGuiApplication) -> None:
     application.setOrganizationDomain("remarkable.com")
     application.setQuitOnLastWindowClosed(True)
     application.styleHints().setColorScheme(Qt.ColorScheme.Light)
+    install_relay()                  # worker results reach the GUI thread through it
 
 
 def sync_failure_status(error: Exception | None) -> SyncStatus:
@@ -105,6 +106,7 @@ class QuickApp:
     def __init__(self, source: LibrarySource, cache_dir: Path, *, config_dir: Path | None = None,
                  liveview_factory: Callable | None = None, now=None, main: QUrl = MAIN_URL,
                  network_information=None) -> None:
+        install_relay()              # on the GUI thread, before any worker can emit
         self.source = source
         self.cache_dir = cache_dir
         self.main = main

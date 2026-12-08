@@ -1631,7 +1631,7 @@ class LibraryController(QObject):
             finally:
                 if pdf is not None:
                     pdf.close()
-            emit_from_worker(self, lambda: self._tocLoaded.emit(document_id, chapters))
+            emit_from_worker(self, self._tocLoaded.emit, document_id, chapters)
         _toc_jobs().start(_Job(job))
 
     def _toc_done(self, document_id: str, chapters) -> None:
@@ -1730,7 +1730,7 @@ class LibraryController(QObject):
                 ok = path is not None and unlock(path, str(password or ""))
             except Exception as err:            # offline, not cached, unreadable: not unlocked
                 log.warning("could not set password for %s: %s", node.id, type(err).__name__)
-            emit_from_worker(self, lambda: self._unlocked.emit(str(document_id), ok))
+            emit_from_worker(self, self._unlocked.emit, str(document_id), ok)
         _toc_jobs().start(_Job(job))
 
     def _unlock_done(self, document_id: str, ok: bool) -> None:
