@@ -23,7 +23,7 @@ from typing import Callable
 
 from core.models import (ROOT_ID, TRASH_ID, Content, Document, DocumentTree, FileType, Folder, Node,
                          Page)
-from core.edits import (IMPORT_FILES, PAGE_EDITS, AnchoredGroupAdd, Change, Edit, EditError, ImageDelete, ImageInsert, ImageTransform, ItemsTransform,
+from core.edits import (IMPORT_FILES, PAGE_EDITS, AnchoredGroupAdd, AnchorSet, Change, CurrentLayerChange, Edit, EditError, ImageDelete, ImageInsert, ImageTransform, ItemsTransform,
                         LayerAdd, LayerAttachChange, LayerDelete, LayerMergeChange, LayerMergeDown, LayerMove,
                         LayerMoveChange, LayerRename, LayerRenameChange, LayerVisibility, LayerVisibilityChange,
                         PageAdd, PageCopy, PageDelete, PageHistory, PageImport, PageMove, PageTemplate, SceneFlagChange,
@@ -33,7 +33,7 @@ from core.edits import (IMPORT_FILES, PAGE_EDITS, AnchoredGroupAdd, Change, Edit
                         scene_changes, swapped, _alias)
 from core.sync import SyncClient, SyncError, build_index, file_entry, sha256_hex
 from core.config import atomic_write_json, read_json
-from viewer import rm_layer, rm_select, rm_stroke, rm_writer
+from viewer import rm_anchoring, rm_layer, rm_select, rm_stroke, rm_writer
 from viewer.rm_parser import PageScene, RmParseError, parse
 from viewer.templates import parse_pagedata
 
@@ -1679,7 +1679,10 @@ class LibrarySource:
         and those of the groups below it deleted (rm_layer.clear_lines_in_layer, as
         SceneController::clearLinesInLayer does), kept as one StrokeDelete and one undo
         step, whose undo puts each stroke back right after its deleted self in the app's
-        order. None, with nothing kept, when the layer holds no stroke."""
+        order. On a page with typed text, each anchored group the clear empties (no item
+        and no child group with content left) is also detached and its anchor removed,
+        as 3.29 does (rm_anchoring.emptied_groups), in the same step. None, with nothing
+        kept, when the layer holds no stroke."""
         with self._history_lock:
             doc = self._editable(doc, page_id)
             history = self._history(doc.id, page_id)
@@ -1693,20 +1696,40 @@ class LibrarySource:
             idx = int(layer_index)
             if not 0 <= idx < len(infos):
                 raise EditError(f"no layer {idx} of {len(infos)}")
-            _, deleted = rm_layer.clear_lines_in_layer(before.page, author=self.sync.author(),
-                                                       layer=infos[idx].node_id)
+            cleared, deleted = rm_layer.clear_lines_in_layer(before.page, author=self.sync.author(),
+                                                             layer=infos[idx].node_id)
             if not deleted:
                 return None
             edit = StrokeDelete.new(doc.id, page_id, [before.ref(i) for i, _ in deleted], now_ms)
             self._add_edit(doc, edit)
-            history.push([StrokeChange(readd=tuple(StrokePart(before.ref(i), raw.hex()) for i, raw in deleted))])
+            strokes = StrokeChange(readd=tuple(StrokePart(before.ref(i), raw.hex()) for i, raw in deleted))
+            steps: list = [strokes]
+            emptied = []
+            if rm_stroke.has_text(rm_writer.split(before.page)[1]):
+                emptied = rm_anchoring.emptied_groups(before.page, cleared, infos[idx].node_id)
+            if emptied:
+                # createEraseItemsActions (0x1409931c0): a group left with nothing is detached
+                # (SceneDeleteGroupActionCrdt) and its anchor removed (0x14096f3a0), all in the
+                # same macro: one step, whose undo puts the strokes back, then the groups.
+                self._add_edits(doc, [(AnchorSet.new(doc.id, page_id, before.ref(node), now_ms,
+                                                     anchor=("page", 0, 0), attached=False), None)
+                                      for node in emptied])
+                after = self.staged(doc).replay(page_id)
+                nodes = [c for c in (scene_changes(before, after, erase=True) or ())
+                         if not isinstance(c, StrokeChange)]
+                steps = nodes + [strokes]
+            history.push(steps)
             history.seen = self._seen(doc.id, page_id)
         return edit
 
     def set_current_layer(self, doc: Document, page_id: str, layer_index: int,
                           now_ms: int) -> SceneFlags | None:
-        """Persist active layer `layer_index` to SceneInfo field 1 without disturbing the
-        undo stack. None when unchanged (or default Layer 1 on an empty page)."""
+        """Persist active layer `layer_index` to SceneInfo field 1 as one undo step: 3.29's
+        set-current-layer command (0x140958470) is a swap-style undo command (redo reads
+        the current index, 0x1408a57a0, sets the stored one, 0x1408aa470, and keeps the
+        old one), so undo puts the previous current layer back and redo this one
+        (CurrentLayerChange). None, with no step, when unchanged (or default Layer 1 on
+        an empty page)."""
         with self._history_lock:
             doc = self._editable(doc, page_id)
             history = self._history(doc.id, page_id)
@@ -1721,8 +1744,15 @@ class LibrarySource:
             cur_node, _, _ = rm_layer.scene_info(before.page)
             if cur_node == target_node:
                 return None
+            nodes = [info.node_id for info in infos]
+            if cur_node in nodes:
+                old_node = cur_node
+            else:                   # no live current layer: Layer 1, else the top one (as the page opens)
+                old_node = rm_writer.LAYER_1 if rm_writer.LAYER_1 in nodes else nodes[-1]
             edit = SceneFlags.new(doc.id, page_id, now_ms, current_layer=before.ref(target_node))
             self._add_edit(doc, edit)
+            if old_node != target_node:
+                history.push([CurrentLayerChange(before.ref(old_node), before.ref(target_node))])
             history.seen = self._seen(doc.id, page_id)
         return edit
 

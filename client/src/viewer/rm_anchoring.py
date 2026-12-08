@@ -16,9 +16,25 @@ Inferred and kept so (the binary is silent): the line rectangle is the QTextLine
 (x, top, allotted width, height); an item's bounds are Line::boundingRect; "smaller" of
 two long items is the one with fewer points and the 256-point limit counts the
 densified polygon; a leaf pair is tried when the first leaf's box grown by (2d, d)
-meets the second's; the (r) clusters get their groups with the kind decided as for a
-new stroke; a merged group's RemoveAnchorAction stamps anchorId 0:0; an emptied group
-is only detached; images and glyph ranges do not take part (strokes only).
+meets the second's; a merged group's RemoveAnchorAction stamps anchorId 0:0; an emptied
+group is only detached.
+
+Binary-verified: each leftover loose cluster ("(r)") of anchorItems (0x14096ca70) is
+passed to 0x140977bf0 with no items, isBidirectional false and nothing joined, so it
+always becomes its own Vertical group (kind 2, threshold THRESHOLD), never a kind decided
+per cluster. Erase all (ClearPage, 0x1409931c0) detaches the groups it empties and
+removes their anchor (`emptied_groups`).
+
+In 3.29 inserted images (0x140950bd0 -> 0x140951040 -> anchorItems mode 2) and pasted
+items (0x14042cd00 -> 0x140951040) on a page with text ARE anchored; this client places
+images unanchored (it draws no anchored images), a kept deviation.
+
+Which loose items are clustered: glyph ranges are scene items of kind 1 (block 0x03; item
+switch 0x140a65c90) and 3.29's clustering (0x140a58e00) skips kind 1, so they never take
+part; groups (kind 2) are left out of loose clustering too; every other loose item, images
+included, is clustered in 3.29. This client clusters only strokes (BLOCK_LINE_ITEM v2), so
+a loose image near a new stroke is not absorbed: part of the kept "no anchored images"
+deviation.
 """
 
 from __future__ import annotations
@@ -580,7 +596,9 @@ def _live_items(blocks: list[w.Block], node: tuple[int, int]) -> list[tuple[w.It
 
 def read_view(blocks: list[w.Block], layer: tuple[int, int], layout: TextLayout) -> View:
     """The anchored groups directly on `layer` (live group items whose node is attached),
-    with their strokes in scene coordinates, and the layer's own loose strokes."""
+    with their strokes in scene coordinates, and the layer's own loose strokes. Only strokes
+    (BLOCK_LINE_ITEM v2) are read: glyph ranges (kind 1, never clustered in 3.29) and images
+    (clustered in 3.29, not here) are left out."""
     anchors = read_anchors(blocks)
     nodes = rs.group_nodes(blocks, layer)
     parent = dict(nodes)
@@ -599,6 +617,7 @@ def read_view(blocks: list[w.Block], layer: tuple[int, int], layout: TextLayout)
     live = {node: _live_items(blocks, node) for node in [layer] + [n for n, _ in nodes]}
 
     def leaves(node: tuple[int, int]) -> list[Leaf]:
+        # Strokes only (see read_view): no glyph ranges, no images.
         out, where = [], offset(node)
         for item, block in live[node]:
             if block.type == w.BLOCK_LINE_ITEM and block.version >= 2:
@@ -829,7 +848,10 @@ def place(page: bytes, *, author: bytes, layer: tuple[int, int], values: Sequenc
         clones += made
     for leaves in rest:
         geos = [leaf.geo for leaf in leaves]
-        group_kind, group_d = decide_kind(layout, geos, 0)
+        # anchorItems calls 0x140977bf0 once more for each (r) cluster with no items,
+        # isBidirectional false and nothing joined: its group is kind 2, Vertical
+        # (FUN_1408cdd50(group, 2)), with the manager's THRESHOLD, whatever the text is.
+        group_kind, group_d = VERTICAL, THRESHOLD
         at = layout.index_at(gravity(geos, layout.rect))
         there = layout.position(at)
         page, made_node = rm_anchor.add_group(page, author=author, layer=layer, char_id=layout.anchor_id(at),
@@ -927,6 +949,32 @@ def regroup(page: bytes, *, author: bytes, layer: tuple[int, int], nodes: Sequen
         index = layout.index_at(gravity(group.geos(), layout.rect))
         page, _ = _reanchor(page, author, group, layout.anchor_id(index), layout.position(index))
     return Regrouped(page, made_nodes, made_clones)
+
+
+def emptied_groups(before: bytes, after: bytes, layer: tuple[int, int]) -> list[tuple[int, int]]:
+    """The anchored groups below `layer` that a clear (`before` -> `after`, strokes
+    deleted, rm_stroke.clear_layer) left with nothing: they had live items before, and
+    now hold no live item of any kind (an image stays) and no child group that does.
+    3.29's createEraseItemsActions (0x1409931c0) gives each such node a
+    SceneDeleteGroupActionCrdt (detached, SceneTreeMove to 0:0) and the anchor manager's
+    remove action (0x14096f3a0) for an anchored one. In the order the app walks the nodes
+    (each before the ones below it); only groups attached to the tree count."""
+    old, new = w.split(before)[1], w.split(after)[1]
+    layer = tuple(layer)
+    anchored = rs.anchored_nodes(new)
+    nodes = rs.group_nodes(new, layer)
+    children: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for node, parent in nodes:
+        children.setdefault(parent, []).append(node)
+    had_items = {node for node in [layer] + [n for n, _ in nodes]
+                 if any(block.type != w.BLOCK_GROUP_ITEM for _, block in _live_items(old, node))}
+
+    def empty(node: tuple[int, int]) -> bool:
+        if any(block.type != w.BLOCK_GROUP_ITEM for _, block in _live_items(new, node)):
+            return False
+        return all(empty(child) for child in children.get(node, ()))
+
+    return [node for node, _ in nodes if node in anchored and node in had_items and empty(node)]
 
 
 # ------------------------------------------------------------------ what an action changed

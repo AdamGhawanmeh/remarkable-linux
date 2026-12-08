@@ -1273,8 +1273,9 @@ def clear_layer(page: bytes, *, layer: tuple[int, int] | None = None) -> Cleared
     that kind is a line or a PDF/EPUB text highlight (glyph range, 0x03), and both go;
     strokes stored with version 1 points (which this client cannot put back) are left. The app also detaches
     a group node that is left empty (SceneDeleteGroupActionCrdt, a SceneTreeMove to 0:0)
-    and drops its anchor; the client leaves such a group in place, empty, here (its
-    eraser detaches one, rm_anchoring.regroup). Untouched when the layer holds no stroke."""
+    and drops its anchor; this function leaves such a group in place, empty: the caller
+    (LibrarySource.clear_lines_in_layer) detaches the anchored ones and removes their
+    anchor (rm_anchoring.emptied_groups). Untouched when the layer holds no stroke."""
     header, blocks = w.split(page)
     layer = _layer(blocks, layer)
     nodes = [layer] + [node for node, _ in group_nodes(blocks, layer)]

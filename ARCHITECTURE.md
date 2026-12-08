@@ -1436,8 +1436,16 @@ code is in the binary, mouse path included:
   `clearLinesInLayer(currentLayer)`; the Layers foldout's slot keeps its index), keeps
   it as one `StrokeDelete` (pending edit) and one undo step (`StrokeChange` readd in
   that order), and nothing when the layer holds no stroke.
-- Deviations: an emptied group node is left attached and anchored by Erase all (the
-  eraser instead regroups and detaches emptied groups, §5.1 anchoring); strokes stored with version-1 points (which the client cannot put
+- On a page with typed text, each **anchored** group node the clear leaves with no live
+  item and no child group with content is detached and its anchor removed in the same
+  undo step, as the `SceneDeleteGroupActionCrdt` + 0x14096f3a0 pair above
+  (`rm_anchoring.emptied_groups`; an `AnchorSet` to `0:0`, detached, kept with the
+  strokes' `StrokeChange` and the `AnchorChange`s of `edits.scene_changes`; undo puts the
+  strokes back, then the groups). A group still holding an image is not emptied (images
+  stay, as the filter has it).
+- Deviations: a group node emptied by Erase all that is not anchored (or any group on a
+  page without typed text) stays attached, where 3.29 detaches every group node all of
+  whose items went [O, above]; strokes stored with version-1 points (which the client cannot put
   back) stay. Glyph ranges (PDF/EPUB text highlights, block 0x03) go with the strokes,
   as the filter has it (§5.11).
   Checked read-only on the same 150 cached pages: every current-layer clear takes no
@@ -1649,15 +1657,27 @@ position as a QPointF (never stored).
   stroke or erase stays one undo step (`edits.scene_changes`: `AnchorChange` + the
   stroke changes); replay re-runs the same placement, so a restarted ledger gives the
   same bytes; undo restores the same scene, not the same bytes (it appends, as every
-  undo here does). Inferred and kept so [I]: the (r) clusters' groups (kind decided as
-  for a new stroke, `noMerge`); the stroke polygon is its points (0x140b3fd90 not read);
+  undo here does). Each leftover (r) cluster of `anchorItems` becomes its own group,
+  **Vertical** (kind 2, threshold 35.748032) [O: 0x14096ca70 passes isBidirectional =
+  false to 0x140977bf0 for each of them, with no joined groups]. Inferred and kept so
+  [I]: the stroke polygon is its points (0x140b3fd90 not read);
   the line rectangle is the QTextLine's (x, top, width up to text right − 4, height) and
   the text box (x, y, x + width (0 → 702), last line bottom + 4); item bounds are the
   stroke's bounding rect; the 256-point limit counts densified points; point-in-polygon
   is even-odd; RemoveAnchorAction is stamping anchorId `0:0` with the next id; "most
-  children" counts the node's own live items; only strokes take part (images and glyph
-  ranges are left where they are); the measure is Qt's when a QGuiApplication exists,
-  else the estimates.
+  children" counts the node's own live items; the measure is Qt's when a QGuiApplication
+  exists, else the estimates.
+- **Which items take part** [O, read 2026-12-08: 0x140a58e00, 0x140977bf0, 0x140971e20,
+  0x140a65c90]. The block reader's item switch (0x140a65c90) gives a glyph range (block
+  0x03) item kind byte 1 (+8; "unable to get glyphrange from type="), a group kind 2.
+  Clustering (0x140a58e00) skips every kind-1 item, and kind 2 when called for loose
+  items (flag 1, as 0x140971e20 calls it); 0x140971e20 takes kind 2 as the joinable
+  groups; 0x140977bf0 itself has no kind test (it clones and moves every item it is
+  given through the item's virtual +0x08/+0x48). So **glyph ranges never take part**,
+  and every other loose item (strokes, shapes, **images**) is clustered, absorbed and
+  grouped like a stroke. Deviation kept: the client clusters only strokes, so a loose
+  image near a new stroke stays where it is (the client draws no anchored images, as
+  for inserting and pasting images below).
 
 **Moving, scaling and rotating a selection** [O; the stroke math checked on a real library:
 4,226 cached v6 pages, 31,999 live strokes with a moveId]. There is no transform on nodes; a
@@ -2928,9 +2948,12 @@ on a page).
   `setBackgroundVisible` 0x1409583c0 → 0x1408aa340; `setRootDocumentVisible` 0x14095e5e0 →
   0x1408aad70):** field 1 (`currentLayer`, LWW id), field 2 (`backgroundVisible`, LWW bool),
   field 3 (`rootDocumentVisible`, LWW bool), each taking `++clock` when changed.
-  Deviation: in the client, `setCurrentLayer` persists field 1 without pushing an undo step
-  so Ctrl+Z reverts content/layer mutations rather than layer-selection clicks (while add,
-  delete, move and merge restore `currentLayer` as part of their own undo steps).
+  `setCurrentLayer` is an undo command [O: 0x140958470 builds a swap-style command; redo
+  reads the current index (0x1408a57a0), sets the new one (0x1408aa470) and keeps the old
+  one, so undo and redo swap]. The client pushes one `CurrentLayerChange(old, new)` step
+  per switch (none when the layer is unchanged; with no live current layer the old one is
+  Layer 1, else the top layer, as the page opens); add, delete, move and merge still
+  restore `currentLayer` as part of their own undo steps.
 - **Hidden layer behavior:** `Scene::addLine` (0x1409578c0), `Scene::erase` (0x140996ae0),
   `Scene::cloneAddAndSelectItems` (0x1409af310), `SceneController::addSelectionRect`
   (0x140437a20) and `SceneController::selectImageAtPoint` (0x140446740) do not check
@@ -3376,7 +3399,11 @@ new lines uses the app's body line (69.546875, §5.1) and positions come from th
 QTextDocument layout, the anchor's y being the baseline of the line the room's centre is
 on (2026-11-27; before, the paragraph's first line and a 71.5 px line); the pasted
 strokes always make one new group (no clustering, no joining a group they overlap);
-images are placed in the room but not anchored (this client draws no anchored images);
+images are placed in the room but not anchored (this client draws no anchored images;
+3.29 anchors them: insert image 0x140950bd0 and paste 0x14042cd00 both place items
+through 0x140951040, which, when the scene has an anchor manager (`ctx+0x370`), calls
+`anchorItems(mgr, items, layer, mode 2, noMerge 0)` [O], so an image dropped or pasted on
+a text page joins or makes a group like strokes do; kept as a deviation);
 undo leaves the emptied group node (as the eraser does). `AnchoredGroupAdd` replay makes
 no group when its character is not on the page, and the strokes then go on the layer.
 Checked: `test_bridge_polish_offline` (Ctrl+V in text mode through main.qml: the room,

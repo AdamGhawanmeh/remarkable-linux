@@ -2085,7 +2085,17 @@ class SceneFlagChange:
     new_value: bool
 
 
-BODY_TEXT = (1, None, None)         # how a paragraph without a style of its own is stored
+@dataclass(frozen=True)
+class CurrentLayerChange:
+    """The page's current layer switched (3.29's set-current-layer command, 0x140958470:
+    a swap-style undo command that keeps the old index, so undo and redo swap back and
+    forth): swapped by undo/redo between `old` and `new` (layer references)."""
+
+    old: ItemRef
+    new: ItemRef
+
+
+BODY_TEXT = (1, None, None)        # how a paragraph without a style of its own is stored
 
 
 def swapped(changes: tuple, doc_id: str, page_id: str, now_ms: int,
@@ -2166,6 +2176,11 @@ def swapped(changes: tuple, doc_id: str, page_id: str, now_ms: int,
         if isinstance(change, SceneFlagChange):
             edits.append(SceneFlags.new(doc_id, page_id, now_ms, **{change.field: change.old_value}))
             back.append(SceneFlagChange(change.field, change.new_value, change.old_value))
+            continue
+        if isinstance(change, CurrentLayerChange):
+            old, new = name(change.old), name(change.new)
+            edits.append(SceneFlags.new(doc_id, page_id, now_ms, current_layer=old))
+            back.append(CurrentLayerChange(new, old))
             continue
         if isinstance(change, AnchorChange):
             node = name(change.node)

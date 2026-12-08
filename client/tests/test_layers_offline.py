@@ -553,12 +553,17 @@ class LayerEditsLibraryTests(unittest.TestCase):
         sc = self.scene()
         self.assertEqual((len(sc.layers[0].strokes), len(sc.layers[1].strokes)), (1, 3))
 
-        # Switch active layer back to Layer 1 without disturbing undo stack
+        # Switch active layer back to Layer 1: one undo step (3.29 set-current-layer, 0x140958470)
+        layer2 = self.scene().layers[1].node_id
         self.assertEqual(self.source.history_state(self.doc, PAGE1), (True, False))
         self.source.set_current_layer(self.doc, PAGE1, 0, NOW + 5)
         self.assertEqual(self.scene().current_layer, w.LAYER_1)
         self.assertEqual(self.source.history_state(self.doc, PAGE1), (True, False))
-        # Undo still undoes the paste on Layer 2!
+        # The first undo puts Layer 2 back as the current layer ...
+        self.assertTrue(self.source.undo(self.doc, PAGE1, NOW + 5))
+        self.assertEqual(self.scene().current_layer, layer2)
+        self.assertEqual(len(self.scene().layers[1].strokes), 3)
+        # ... the next one undoes the paste on Layer 2.
         self.assertTrue(self.source.undo(self.doc, PAGE1, NOW + 6))
         self.assertEqual(len(self.scene().layers[1].strokes), 2)
 
