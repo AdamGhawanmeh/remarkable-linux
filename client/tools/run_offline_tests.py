@@ -16,7 +16,10 @@ Isolation:
   - each worker gets its own XDG_CONFIG_HOME, XDG_CACHE_HOME, XDG_DATA_HOME,
     XDG_RUNTIME_DIR (mode 0700) and TMPDIR under one temporary directory, so the tests can
     never touch ~/.config or ~/.cache/remarkable-linux; the directory is deleted at the end,
-    also after Ctrl+C;
+    also after Ctrl+C, SIGTERM or SIGHUP (e.g. from an outer `timeout`): then every running
+    worker's process group gets SIGTERM, SIGKILL two seconds later, and the exit status is
+    130 (Ctrl+C) or 128+signal (143 for SIGTERM); a module that exceeds --timeout has its
+    whole process group killed;
   - QT_QPA_PLATFORM is offscreen in every worker;
   - the Qt resource pack (client/src/assets/remarkable.rcc) is made fresh once, up front,
     in the parent, so the workers never rebuild it (and never race on it);
@@ -175,10 +178,16 @@ class Runner:
         (base / "run").chmod(0o700)
         return env
 
-    def kill_all(self) -> None:
+    def kill_all(self, grace: float = 2.0) -> None:
+        """SIGTERM every running worker's process group, SIGKILL what is left after `grace`."""
         with self.lock:
             procs = list(self.procs)
         for proc in procs:
+            kill(proc, signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline and any(p.poll() is None for p in procs):
+            time.sleep(0.05)
+        for proc in procs:      # also the group's other members, when the leader is already gone
             kill(proc)
 
     def run(self, module: str) -> dict:
@@ -195,6 +204,8 @@ class Runner:
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         with self.lock:
             self.procs.add(proc)
+            if self.stop.is_set():      # started while the run was being torn down
+                kill(proc)
         try:
             try:
                 out, err = proc.communicate(timeout=self.timeout)
@@ -224,14 +235,29 @@ class Runner:
         return info
 
 
-def kill(proc: subprocess.Popen) -> None:
+def kill(proc: subprocess.Popen, sig: int = signal.SIGKILL) -> None:
+    """Signal the worker's whole process group (it is its own session leader)."""
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(proc.pid, sig)
     except (ProcessLookupError, PermissionError):
         try:
-            proc.kill()
+            proc.send_signal(sig)
         except OSError:
             pass
+
+
+class Terminated(KeyboardInterrupt):
+    """Raised in the main thread by SIGTERM/SIGHUP so the Ctrl+C cleanup path runs."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _terminate(signum, _frame) -> None:
+    for sig in (signal.SIGTERM, signal.SIGHUP):     # a second signal must not break the cleanup
+        signal.signal(sig, signal.SIG_IGN)
+    raise Terminated(signum)
 
 
 def synthetic(module: str, text: str) -> dict:
@@ -296,6 +322,9 @@ def main() -> int:
     results: list[dict] = []
     started = time.monotonic()
     interrupted = False
+    exit_code = 130
+    signal.signal(signal.SIGTERM, _terminate)
+    signal.signal(signal.SIGHUP, _terminate)
     executor = ThreadPoolExecutor(max_workers=args.jobs)
     try:
         futures = [executor.submit(runner.run, m) for m in queue]
@@ -310,18 +339,20 @@ def main() -> int:
             print(f"[{done}/{total}] {info['module']}  {info['duration']:.1f}s  {status}", flush=True)
             if args.verbose and info["err"]:
                 print(info["err"].rstrip(), flush=True)
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as e:
         interrupted = True
+        if isinstance(e, Terminated):
+            exit_code = 128 + e.signum
         runner.stop.set()
         print("\ninterrupted; stopping the running modules", file=sys.stderr)
-        runner.kill_all()
     finally:
         runner.stop.set()
-        executor.shutdown(wait=True, cancel_futures=True)
         runner.kill_all()
+        # The workers are dead, so their threads end by themselves; do not block on them.
+        executor.shutdown(wait=False, cancel_futures=True)
         shutil.rmtree(root, ignore_errors=True)
     if interrupted:
-        return 130
+        return exit_code
     wall = time.monotonic() - started
 
     if not args.no_timings:
