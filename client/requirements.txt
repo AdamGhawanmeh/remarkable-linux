@@ -7,3 +7,4 @@ pypdf>=6.0           # PDF export: keeps original PDF pages as vectors
 aiortc>=1.15         # Screen Share: the WebRTC data channel from the tablet
 websockets>=15       # Screen Share: the cloud notifications socket
 pyOpenSSL>=24        # Screen Share: the tablet's DTLS certificate fingerprint
+numpy>=2.0           # Pencil/Shader rasterising: vectorised pixel loops

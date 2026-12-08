@@ -1989,9 +1989,20 @@ rasteriser (0x140b19420) calls the fill per span.
 - **Shader** (ShaderPipeline vtable 0x140e8e528: per point 0x140b334d0, fill
   0x140b2c5a0). Per point: k = speed/4 (u16 point field ×0.25), s = 0 below 2, 1 above
   10, else smoothstep((k − 2)/8) = (3 − 2t)t²; opacity factor = 0.8 + 0.2 (1 − s); the
-  pressure byte / 255 is kept beside it. The segments are rasterised into 32 × 32 tiles of
-  8-bit coverage (anti-aliased), then blended into the target per pixel with the colour C
-  (premultiplied ARGB, pipeline +0x78). 32-bit target (0x140b053f0 / 0x140b059a0; the
+  pressure byte / 255 (p) is kept beside it. The segments are rasterised into 32 × 32
+  tiles of 8-bit coverage, then blended into the target per pixel with the colour C
+  (premultiplied ARGB, pipeline +0x78, the **opaque** palette colour: the opacity factor
+  does not scale C). Coverage [O, read 2026-12-08: span fill 0x140b37640 → 0x140b2f0a0]:
+  at each pixel **centre** inside a triangle (no anti-aliasing), min(1, op + 0.3 p) × 255,
+  written as the **maximum** with what the tile holds (not accumulated); op and p
+  interpolate along the segment, constant across it. Joins and caps: both pipelines set
+  the tessellator's join byte 1 (round) and cap byte 2 (round) (selector 0x140b2ace0,
+  context ctor 0x140b0d080). A round join (0x140b30ba0 / 0x140b30590) is a fan of radius
+  half-width around the joint, n = min(30, ceil(|r·dθ| / π)) steps when the turn is ≥ π/10,
+  else one bevel; a round cap (0x140b24610) is a half disc of the same radius. A stroke
+  whose points never leave the first point draws **nothing** (addPoint 0x140b326a0 /
+  0x140b32cc0 reach state 2 only with a segment; finish 0x140b2c310 and the start cap
+  0x140b2cca0 act only then). 32-bit target (0x140b053f0 / 0x140b059a0; the
   0x140b051a0 / 0x140b055e0 variants, chosen by a target flag +0x71, and every 16-bit RGB565
   path first dither the coverage c with the noise table, c &= (perm[perm[y & 255] + (x &
   255)] | 0xF0)). The RGB565 pair is 0x140b04af0 (read: the additive white-tint rule
@@ -2014,18 +2025,25 @@ rasteriser (0x140b19420) calls the fill per span.
   w / w) at four scales: n = N(u, v) >> 3 + ((N(7x, 7y) + 3 N(3x, 3y) + 2 N(x, y)) / 6 · 7 >>
   3), and the pixel takes the stroke colour when n ≤ d', where d' = d when h ≤ 2, else d ×
   1 for |v|/h < 0.5, × (1 − smoothstep(2(|v|/h − 0.5))) up to 1, 0 beyond.
-  [I] not read: the rasteriser's S and origin (0x140b19420, param+0x20/0x24/0x28), the
-  attribute generators' exact outputs and the target flag +0x71 on the desktop.
-- **The client** (`viewer.brushes`, milestone parity/brush-shaders-l3) blends the Shader
-  per pixel as above (coverage from Qt's anti-aliased fill of the same quads) and fills v2
-  pencils with the noise threshold above. [I] choices: C is the stroke's palette ARGB
-  (opaque for the palette greys, so a shader stroke is a near-opaque multiply; how 3.29
-  fills +0x78 and whether the pressure kept at +0x74 scales coverage were not read), the
-  opacity factor scales C; noise scale S = 1 and origin = the stroke's first point;
-  N's arguments floor + 8-bit fraction; Shader joins are bevels with butt caps, pencil
-  segments overlap by the half-width; a one-point Shader stroke draws nothing, a one-point
-  v2 pencil is a segment as long as it is wide; the 32-bit
-  path is not dithered; SVG export embeds these strokes as PNG images (the Shader's under
+  S = 1.0 (the FillPencil ctor sets it, nothing writes it again; 0x140b0d080) and the
+  origin is the view transform's map of (0, 0): the **page origin in device pixels**, so
+  the grain is in screen pixels anchored to the page (same size at any zoom, moves with a
+  pan) [O]. Round joins and caps and the one-point rule as for the Shader [O]. [I] not
+  read: the attribute generators' exact outputs and the target flag +0x71 on the desktop.
+- **The client** (`viewer.brushes`, parity/p3-p4-shader-and-pencil, NumPy) does the
+  above: Shader coverage per pixel centre over the segment quads plus a disc of the
+  half-width at every point (round joins and caps), min(1, op + 0.3 p) max-combined, C
+  opaque; v2 pencils with the noise threshold above, origin = the page origin — on screen
+  drawn straight into the 32-bit device image with origin = the painter's map of (0, 0)
+  (grain in device pixels), in exports at page resolution with origin (0, 0); one-point
+  strokes of either draw nothing. The vectorised fills are bit-identical to the scalar
+  reference helpers (tests). [I] choices: coverage rounding floor(v·255 + 0.5); fans use
+  their joint's own op/p (per-vertex interpolation over fan triangles not traced); a turn
+  under π/10 is covered by the disc instead of 3.29's bevel (sub-pixel difference); a
+  pencil pixel inside only a disc uses u = the arc at that point, v = its distance signed
+  by the incoming segment's side, and that point's d and h; N's arguments floor + 8-bit
+  fraction of the integer pixel coordinate; a painter that is not a 32-bit QImage gets the
+  page-resolution image scaled (grain scales with it); the 32-bit path is not dithered; SVG export embeds these strokes as PNG images (the Shader's under
   `mix-blend-mode:multiply`), and the PDF export draws them as images too.
 Not 1:1 here: typed-text font sizes (`crdt::TextProperties::FontSize`). The typed-text
 fonts are the proprietary reMarkable Sans and reMarkable Serif Small, embedded in the exe;

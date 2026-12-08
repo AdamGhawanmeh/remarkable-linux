@@ -932,8 +932,31 @@ class RendererTests(unittest.TestCase):
         self.assertGreater(hl.red(), 200)
         self.assertLess(hl.blue(), hl.red() - 30)  # yellow tint over white
         self.assertEqual(px(752, 50).lightness(), 255)  # hidden pencil layer not drawn
+
+    @staticmethod
+    def _hidden_pencil_scene(points):
+        return parse(v6_file(
+            tree_node(ROOT), tree_node(LAYER_B, "Notes", False), scene_tree(LAYER_B),
+            group_item(ROOT, (1, 30), LAYER_B),
+            line_item(LAYER_B, (1, 42), tool=14, color=6, points=points_v2(points))))
+
+    @staticmethod
+    def _non_white(img, x0, x1, y0, y1):
+        return sum(1 for x in range(x0, x1) for y in range(y0, y1)
+                   if img.pixelColor(x, y).lightness() < 255)
+
+    def test_hidden_layer_pencil_drawn_only_with_include_hidden(self):
+        # Page x origin sits at image x 702 at scale 1; the stroke spans page x 40..160 at y 50.
+        scene = self._hidden_pencil_scene([(40, 50, 1, 0, 8, 255), (160, 50, 1, 0, 8, 255)])
+        box = (702 + 20, 702 + 180, 30, 70)
+        self.assertEqual(self._non_white(render_image(scene, include_hidden=False), *box), 0)
+        self.assertGreater(self._non_white(render_image(scene, include_hidden=True), *box), 0)
+
+    def test_one_point_pencil_draws_nothing(self):
+        # 3.29: a one-point pencil stroke emits no triangles (0x140b2c310), so no dot even
+        # with include_hidden (the fixture's hidden layer holds exactly such a stroke).
         shown = render_image(self.scene, scale=0.5, include_hidden=True)
-        self.assertLess(shown.pixelColor(376, 25).lightness(), 255)
+        self.assertEqual(self._non_white(shown, 376 - 10, 376 + 10, 25 - 10, 25 + 10), 0)
 
 
 if __name__ == "__main__":

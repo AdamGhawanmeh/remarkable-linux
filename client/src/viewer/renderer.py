@@ -550,6 +550,8 @@ def ensure_fonts() -> None:
     and painting use reMarkable Sans / Serif Small in the Quick app, the widgets and
     offscreen test runs alike. Needs a QGuiApplication; does nothing without one."""
     global _fonts_loaded
+    from PySide6.QtGui import QFont
+    QFont.Weight.Normal       # PySide6 resolves QFont.Weight lazily: touch it here (GUI thread) so a pool thread never first-resolves it
     if _fonts_loaded:
         return
     from pathlib import Path
@@ -1080,10 +1082,10 @@ def stroke_raster(scene: PageScene, stroke: Stroke, style: StrokeStyle,
     kind = raster_kind(stroke)
     points = _raster_points(scene, stroke, offset)
     if kind == "pencil":
-        return brushes.pencil_image([(x, y, half, pressure) for x, y, half, _, pressure in points], _rgba(style))
+        return brushes.pencil_image([(x, y, half, pressure) for x, y, half, _, pressure in points], _rgba(style),
+                                    origin=(0, 0))      # the page origin (3.29: noise lattice anchored there)
     if kind == "shader":
-        return brushes.shader_image(brushes.shader_points([(x, y, half, k) for x, y, half, k, _ in points]),
-                                    brushes.premultiplied(_rgba(style)))
+        return brushes.shader_image(brushes.shader_points(points), brushes.premultiplied(_rgba(style)))
     return None
 
 
@@ -1373,11 +1375,14 @@ def _paint_item(painter, scene: PageScene, stroke, background: str, layers: str,
 
 def _paint_raster(painter, scene: PageScene, stroke: Stroke, style: StrokeStyle, blend_modes: bool,
                   offset: tuple[float, float]) -> None:
-    """Draw a Shader / v2 pencil stroke. A v2 pencil's pixels are drawn over the page
-    (page resolution, resampled under a scale). The Shader is blended per pixel into a
-    QImage target (device pixels, over the stroke's bounds only; the painter's clip is
-    honoured by drawing the blended copy back); any other painter gets the stroke's
-    multiply image (the luminance weighting needs the destination, so it is left out)."""
+    """Draw a Shader / v2 pencil stroke. On a QImage target both are rendered in device
+    pixels: the Shader is blended per pixel (over the stroke's bounds only; the painter's
+    clip is honoured by drawing the blended copy back), the pencil's grain is laid on the
+    device pixels anchored at the page origin matrix.map(0, 0) (3.29's noise lattice
+    scale is 1.0, so it does not scale with the zoom), drawn with an identity transform.
+    Any other painter gets the stroke's page-resolution image (a pencil's grain then
+    scales with the painter; the Shader's luminance weighting needs the destination, so
+    it is left out)."""
     from PySide6.QtCore import QPoint, QPointF, QRect
     from PySide6.QtGui import QImage, QPainter, QTransform
 
@@ -1385,16 +1390,36 @@ def _paint_raster(painter, scene: PageScene, stroke: Stroke, style: StrokeStyle,
 
     kind = raster_kind(stroke)
     device = painter.device()
-    direct = (kind == "shader" and isinstance(device, QImage)
+    direct = (kind in ("shader", "pencil") and isinstance(device, QImage)
               and device.format() in (QImage.Format.Format_RGB32, QImage.Format.Format_ARGB32,
                                       QImage.Format.Format_ARGB32_Premultiplied))
+    if direct and kind == "pencil":
+        matrix = painter.worldTransform()
+        scale = math.sqrt(abs(matrix.determinant()))
+        points = []
+        for x, y, half, _, pressure in _raster_points(scene, stroke, offset):
+            dx, dy = matrix.map(x, y)
+            points.append((dx, dy, half * scale, pressure))
+        origin = matrix.map(0.0, 0.0)
+        made = brushes.pencil_image(points, _rgba(style), origin=origin,
+                                    clip=(0, 0, device.width(), device.height()))
+        if made is None:
+            return
+        image, x, y = made
+        painter.save()
+        try:
+            painter.setWorldTransform(QTransform())
+            painter.drawImage(QPoint(x, y), image)
+        finally:
+            painter.restore()
+        return
     if direct:
         matrix = painter.worldTransform()
         scale = math.sqrt(abs(matrix.determinant()))
         points = []
-        for x, y, half, k, _ in _raster_points(scene, stroke, offset):
+        for x, y, half, k, pressure in _raster_points(scene, stroke, offset):
             dx, dy = matrix.map(x, y)
-            points.append((dx, dy, half * scale, k))
+            points.append((dx, dy, half * scale, k, pressure))
         points = brushes.shader_points(points)
         rect = brushes.shader_rect(points)
         if rect is None:
@@ -1403,7 +1428,7 @@ def _paint_raster(painter, scene: PageScene, stroke: Stroke, style: StrokeStyle,
         if bounds.isEmpty():
             return
         region = device.copy(bounds).convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
-        brushes.shade_into(region, [(x - bounds.x(), y - bounds.y(), half, f) for x, y, half, f in points],
+        brushes.shade_into(region, [(x - bounds.x(), y - bounds.y(), half, f, pr) for x, y, half, f, pr in points],
                            brushes.premultiplied(_rgba(style)), origin=(bounds.x(), bounds.y()))
         painter.save()
         try:

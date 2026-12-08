@@ -116,7 +116,7 @@ class BlenderTests(unittest.TestCase):
         for dithered, expected in ((False, [40] * 4), (True, [39, 37, 38, 38])):
             image = QImage(4, 1, QImage.Format.Format_ARGB32_Premultiplied)
             image.fill(0)
-            brushes.shade_region(image, b"\xff" * 4, b"\xff" * 4, (40, 40, 40, 40), dithered=dithered)
+            brushes.shade_region(image, b"\xff" * 4, (40, 40, 40, 40), dithered=dithered)
             self.assertEqual([v & 255 for v in pixels(image)], expected)
             self.assertEqual([v >> 24 for v in pixels(image)], expected)
 
@@ -195,8 +195,9 @@ class ShaderRenderTests(unittest.TestCase):
                    if image.pixel(x, y) != WHITE}
         self.assertTrue(changed)
         xs, ys = [x for x, _ in changed], [y for _, y in changed]
-        self.assertGreaterEqual(min(xs), 99)                               # stroke 100..300 x 90..110
-        self.assertLessEqual(max(xs), 301)
+        self.assertGreaterEqual(min(xs), 89)                               # stroke 100..300 x 90..110, round caps +- 10
+        self.assertLessEqual(max(xs), 311)
+        self.assertEqual(image.pixel(95, 100), BLUE)                       # inside the start cap
         self.assertGreaterEqual(min(ys), 89)
         self.assertLessEqual(max(ys), 111)
         self.assertEqual(image.pixel(200, 120), WHITE)
@@ -204,7 +205,8 @@ class ShaderRenderTests(unittest.TestCase):
 
     def test_a_fast_stroke_is_lighter(self):
         slow = painted(scene_of(Tool.SHADING_MARKER, stroke_points(speed=0.0)), white_page())
-        fast = painted(scene_of(Tool.SHADING_MARKER, stroke_points(speed=12.0)), white_page())   # k = 12: 0.8
+        # k = 12: op 0.8; coverage = min(1, op + 0.3 p) so only a light touch (p = 0) shows it
+        fast = painted(scene_of(Tool.SHADING_MARKER, stroke_points(speed=12.0, pressure=0.0)), white_page())
         self.assertEqual(slow.pixel(200, 100), BLUE)
         lighter = fast.pixelColor(200, 100)
         self.assertGreater(lighter.red(), 0x30)
