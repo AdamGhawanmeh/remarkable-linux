@@ -26,6 +26,7 @@ hidden layers are skipped unless requested. Typed text draws above the strokes.
 from __future__ import annotations
 
 import math
+import threading
 from dataclasses import dataclass
 from typing import Callable
 from xml.sax.saxutils import escape, quoteattr
@@ -563,15 +564,43 @@ def ensure_fonts() -> None:
         QFontDatabase.addApplicationFont(str(path))
 
 
+# One QTextDocument per thread, kept for the thread's life. A fresh document per call
+# made the lazy layout's registerHandler connect (a pooled signal-slot mutex) and the
+# document's ~QObject (PySide override lookups, which wait for the GIL) race across
+# threads into a deadlock; reusing it cuts worker-side connects and destroys to once
+# per thread. Not shared between threads: a QTextDocument is not thread-safe.
+_TLS = threading.local()
+
+
+def _thread_doc():
+    from PySide6.QtGui import QTextDocument
+    doc = getattr(_TLS, "doc", None)
+    if doc is None:
+        doc = QTextDocument()
+        _TLS.layout = doc.documentLayout()      # the one connect, now; the doc owns the layout
+        doc.setUndoRedoEnabled(False)           # clear() and the rebuild keep no undo stack
+        _TLS.option = doc.defaultTextOption()   # as a new document has it
+        _TLS.doc = doc
+    return doc
+
+
 def _qt_blocks(block: TextBlock, left: float) -> list[_Block]:
     """The text in a QTextDocument set up as 3.29 sets up its text (0x1409247b0,
-    0x140a3c480, 0x140a3d380), read back line by line."""
-    from PySide6.QtGui import QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument, QTextFormat
+    0x140a3c480, 0x140a3d380), read back line by line. The document is the thread's own,
+    emptied and set up again here, so it lays out as a new one would."""
+    from PySide6.QtGui import (QGuiApplication, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextFormat,
+                                QTextOption)
     ensure_fonts()
-    doc = QTextDocument()
+    doc = _thread_doc()
+    # clear() drops the content, the initial block and its formats, the resources and
+    # the undo stacks; the document-level settings stay, so each one the layout reads is
+    # set here (those this function never sets are put back to a new document's value).
+    doc.clear()
+    doc.setDefaultFont(QGuiApplication.font())
+    doc.setDefaultStyleSheet("")
     doc.setDocumentMargin(DOCUMENT_MARGIN)
     doc.setIndentWidth(INDENT)
-    option = doc.defaultTextOption()
+    option = QTextOption(_TLS.option)           # a new document's default, then the tab stop
     option.setTabStopDistance(doc.indentWidth())
     doc.setDefaultTextOption(option)
     doc.setTextWidth(block.width or NO_WIDTH)
@@ -603,6 +632,12 @@ def _qt_blocks(block: TextBlock, left: float) -> list[_Block]:
             run = QTextCharFormat()
             run.setFont(_qfont(font))
             cursor.insertText(text, run)
+    # The reused document's layout exists before the content is built, and for a document
+    # whose only content is one empty block the edits are block/char format changes that do
+    # not notify it, so it would never lay the block out (lineCount stays 0). A fresh
+    # document created its layout lazily here and laid out everything; marking all content
+    # dirty makes the existing layout redo every block, as a new one would.
+    doc.markContentsDirty(0, doc.characterCount())
     layout = doc.documentLayout()
     out = []
     qb = doc.begin()
