@@ -15,6 +15,8 @@ Only the standard library is used so this module has no runtime dependencies.
 from __future__ import annotations
 
 import base64
+import http.client
+import io
 import json
 import logging
 import platform
@@ -99,11 +101,61 @@ class HttpResponse:
 Transport = Callable[[str, str, Mapping[str, str], bytes | None, float], HttpResponse]
 
 
+# Bodies larger than this are streamed in blocks: http.client writes a bytes body with
+# one sendall(), and the socket timeout bounds that whole call (Python >= 3.5), so a
+# large upload fails on any connection slower than size / timeout ("The write operation
+# timed out"; 30 s at 2 MB/s is 60 MB). A file-like body is sent block by block, each
+# write with the full timeout, so a stalled connection is still noticed after `timeout`.
+STREAM_BODY_BYTES = 1 << 20
+STREAM_BLOCK_BYTES = 1 << 16
+# Only the wait for the reply to a large body is longer: the server reads and checks all
+# of it before it answers. [I] Not taken from the official app; a generous bound.
+LARGE_BODY_REPLY_TIMEOUT_S = 120.0
+
+
+def _reply_wait_connection(base: type[http.client.HTTPConnection], reply_timeout: float):
+    """`base` with blocks of STREAM_BLOCK_BYTES and, once the request is sent, a socket
+    timeout of at least `reply_timeout` for the reply."""
+    class Connection(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, blocksize=STREAM_BLOCK_BYTES, **kwargs)
+
+        def getresponse(self):
+            if self.sock is not None:
+                self.sock.settimeout(max(self.sock.gettimeout() or 0.0, reply_timeout))
+            return super().getresponse()
+    return Connection
+
+
+def _large_body_opener(reply_timeout: float) -> urllib.request.OpenerDirector:
+    http_conn = _reply_wait_connection(http.client.HTTPConnection, reply_timeout)
+    https_conn = _reply_wait_connection(http.client.HTTPSConnection, reply_timeout)
+
+    class HTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(http_conn, req)
+
+    class HTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(https_conn, req, context=self._context)
+
+    # build_opener keeps the default handlers (proxies from the environment included)
+    # and puts these in place of the stock HTTP and HTTPS ones.
+    return urllib.request.build_opener(HTTPHandler, HTTPSHandler)
+
+
 def urllib_transport(method: str, url: str, headers: Mapping[str, str],
                      body: bytes | None, timeout: float) -> HttpResponse:
-    req = urllib.request.Request(url, data=body, method=method, headers=dict(headers))
+    headers = dict(headers)
+    data: bytes | io.BytesIO | None = body
+    open_request = urllib.request.urlopen
+    if body is not None and len(body) > STREAM_BODY_BYTES:
+        data = io.BytesIO(body)                       # shares the bytes' buffer: no copy
+        headers["Content-Length"] = str(len(body))    # else urllib would send it chunked
+        open_request = _large_body_opener(LARGE_BODY_REPLY_TIMEOUT_S).open
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_request(req, timeout=timeout) as resp:
             return HttpResponse(resp.status, dict(resp.headers.items()), resp.read())
     except urllib.error.HTTPError as err:
         return HttpResponse(err.code, dict(err.headers.items()), err.read())
