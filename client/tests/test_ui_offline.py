@@ -193,6 +193,26 @@ class LibraryQueryTests(DemoCase):
         self.assertEqual(relative_time(None), "")
         self.assertTrue(relative_time(datetime.now(timezone.utc)))
 
+    def test_relative_time_ignores_lc_time(self):
+        """Month names stay English whatever LC_TIME is (strftime("%b") would give
+        e.g. "set 22" under it_IT, which also failed install.sh's test run)."""
+        import locale
+        now = datetime(2026, 11, 1, 12, tzinfo=timezone.utc)
+        saved = locale.setlocale(locale.LC_TIME)
+        for name in ("it_IT.UTF-8", "de_DE.UTF-8", "fr_FR.UTF-8", "es_ES.UTF-8"):
+            try:
+                locale.setlocale(locale.LC_TIME, name)
+                break
+            except locale.Error:
+                continue
+        else:
+            self.skipTest("no non-English locale installed")
+        try:
+            self.assertEqual(relative_time(now - timedelta(days=40), now), "Sep 22")
+            self.assertEqual(relative_time(now - timedelta(days=400), now), "Sep 27, 2025")
+        finally:
+            locale.setlocale(locale.LC_TIME, saved)
+
 
 class PageMappingTests(DemoCase):
     def test_pdf_pages_with_inserted_page(self):

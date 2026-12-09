@@ -122,6 +122,8 @@ _FILTER_TYPES = {
 }
 
 _EPOCH = datetime.min.replace(tzinfo=timezone.utc)
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
 def relative_time(when: datetime | None, now: datetime | None = None) -> str:
@@ -137,9 +139,12 @@ def relative_time(when: datetime | None, now: datetime | None = None) -> str:
         return "Yesterday"
     if days < 7:
         return f"{days} days ago"
+    # Fixed English month names: strftime("%b") follows LC_TIME and would mix
+    # e.g. Italian "set" into otherwise English text.
+    month = _MONTHS[when.month - 1]
     if when.year == now.year:
-        return when.strftime("%b %-d")
-    return when.strftime("%b %-d, %Y")
+        return f"{month} {when.day}"
+    return f"{month} {when.day}, {when.year}"
 
 
 def document_tags(doc: Document) -> set[str]:
